@@ -15,6 +15,7 @@ const { HttpError } = require('../utils/httpError');
 const documents = require('../services/documentService');
 const { asyncHandler, unauthorized, forbidden, conflict, badRequest, notFound } = require('../utils/httpError');
 const { formatAbn } = require('../utils/abn');
+const logger = require('../utils/logger');
 
 // Compared against when the email doesn't exist, so response time doesn't reveal which emails are registered.
 const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
@@ -245,6 +246,14 @@ const downloadMyDocument = asyncHandler(async (req, res) => sendDocument(req.use
 
 const downloadUserDocument = asyncHandler(async (req, res) => {
   const user = await User.findById(req.params.userId);
+  if (user?.documents?.[req.params.kind]) {
+    logger.info('[audit] admin downloaded compliance document', {
+      request_id: req.id,
+      admin_id: req.user._id.toString(),
+      target_user_id: user._id.toString(),
+      kind: req.params.kind,
+    });
+  }
   sendDocument(user, req.params.kind, res);
 });
 
