@@ -133,6 +133,12 @@ test('maintenance blocks and bookings exclude each other', async () => {
   const admin = await makeUser('staff_admin');
   const u = await makeUser();
   const block = await api().post('/api/admin/blocked-slots').set(admin.auth).send({ block_date: day(5), start_time: '06:00', end_time: '10:00', reason: 'Deep clean' });
+  // Staff may write anything there, so the public only learns that the kitchen is closed.
+  for (const path of [`/api/availability?date=${day(5)}`, `/api/month-availability?year=${day(5).slice(0, 4)}&month=${Number(day(5).slice(5, 7))}`]) {
+    const seen = await api().get(path);
+    assert.equal(seen.status, 200);
+    assert.ok(!seen.text.includes('Deep clean') && seen.text.includes('Closed'), path);
+  }
   assert.equal(block.status, 201);
   assert.equal((await api().post('/api/bookings').set(u.auth).send(bookingBody({ booking_date: day(5), start_time: '08:00' }))).status, 409);
 
@@ -181,6 +187,8 @@ test('admin status changes follow the state machine', async () => {
   assert.equal((await patch({ payment_status: 'unpaid' })).status, 409);
   assert.equal((await patch({ status: 'pending' })).status, 409);
   assert.equal((await patch({ status: 'bogus' })).status, 400);
+  assert.equal((await patch({ status: 'completed' })).status, 409); // has not started yet
+  await Booking.updateOne({ reference_code: ref }, { start_at: new Date(Date.now() - 3600000) });
   assert.equal((await patch({ status: 'completed' })).body.status, 'completed');
 });
 

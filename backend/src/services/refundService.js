@@ -9,7 +9,8 @@ const Counter = require('../models/Counter');
 const Booking = require('../models/Booking');
 const StorageBooking = require('../models/StorageBooking');
 const outbox = require('./outboxService');
-const { bookingRow, storageRow, email } = require('./syncPayloads');
+const notify = require('./notifications');
+const { email } = require('./syncPayloads');
 const { releaseAndVoid } = require('./bookingService');
 const { toCents, toDollars } = require('../utils/money');
 const { perthToday } = require('../utils/perthTime');
@@ -33,8 +34,11 @@ const refundInvoice = (admin, invoiceNumber, { amount, reason, method, reference
     if (cents <= 0) throw badRequest('Refund amount must be more than $0.');
     if (cents > refundable) throw badRequest(`At most $${toDollars(refundable).toFixed(2)} can still be refunded on this invoice.`);
 
-    // GST is reduced in the same proportion as the price.
-    const gst = inv.total_inc_gst_cents ? Math.round((cents * inv.gst_cents) / inv.total_inc_gst_cents) : 0;
+    // GST is reduced in the same proportion as the price. The last refund takes whatever GST is left,
+    // so rounding across several part refunds always adds up to the invoice.
+    const gstLeft = inv.gst_cents - (inv.refunded_gst_cents || 0);
+    const share = inv.total_inc_gst_cents ? Math.round((cents * inv.gst_cents) / inv.total_inc_gst_cents) : 0;
+    const gst = cents === refundable ? gstLeft : Math.min(share, gstLeft);
     const [note] = await AdjustmentNote.create(
       [
         {
@@ -66,14 +70,19 @@ const refundInvoice = (admin, invoiceNumber, { amount, reason, method, reference
     const linked = Model ? await Model.findById(inv.booking || inv.storage_booking).session(session) : null;
     if (linked) {
       if (fullyRefunded) linked.payment_status = 'refunded';
+      let cancelled = false;
       if (cancel_booking && ['pending', 'approved', 'confirmed'].includes(linked.status)) {
         linked.status = 'cancelled';
         linked.hold_expires_at = undefined;
+        linked.status_reason = reason;
+        cancelled = true;
         if (inv.booking) await releaseAndVoid(linked, 'Cancelled with refund', session);
       }
-      linked.admin_notes = `${linked.admin_notes ? `${linked.admin_notes}\n` : ''}Refund ${note.note_number}: $${toDollars(cents).toFixed(2)} — ${reason}`;
+      linked.admin_notes = `${linked.admin_notes ? `${linked.admin_notes}\n` : ''}Refund ${note.note_number}: $${toDollars(cents).toFixed(2)} — ${reason}`.slice(-2000);
       await linked.save({ session });
-      await outbox.enqueue(inv.booking ? 'upsert_booking' : 'upsert_storage', { row: inv.booking ? bookingRow(linked) : storageRow(linked) }, session);
+      // The refund email below covers the money; the cancellation gets its own notice.
+      if (inv.booking) await notify.booking(linked, cancelled ? 'booking_cancelled' : null, { session, extra: { reason, paid: false } });
+      else await notify.storage(linked, cancelled ? 'storage_cancelled' : null, { session, extra: { reason, paid: false } });
     }
     await outbox.enqueue(
       'send_email',

@@ -12,6 +12,7 @@ const { connectDB, closeDB } = require('../config/db');
 const User = require('../models/User');
 const totp = require('../utils/totp');
 const { seal } = require('../utils/secretBox');
+const { passwordProblem } = require('../utils/passwordPolicy');
 
 (async () => {
   const email = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
@@ -19,7 +20,9 @@ const { seal } = require('../utils/secretBox');
   const role = process.env.ADMIN_ROLE || 'staff_admin';
   const name = process.env.ADMIN_NAME || (role === 'super_admin' ? 'Director' : 'Operations Manager');
 
-  if (!email || password.length < 12 || !['staff_admin', 'super_admin'].includes(role)) {
+  const weak = passwordProblem(password, { email, full_name: name, role });
+  if (weak) console.error(weak);
+  if (!email || weak || !['staff_admin', 'super_admin'].includes(role)) {
     console.error('Set ADMIN_EMAIL, ADMIN_PASSWORD (12+ chars) and ADMIN_ROLE (staff_admin | super_admin).');
     process.exit(1);
   }
@@ -29,6 +32,7 @@ const { seal } = require('../utils/secretBox');
   if (user) {
     user.role = role;
     user.password = password;
+    user.disabled_at = undefined;
     user.token_version = (user.token_version || 0) + 1;
   } else {
     user = new User({ email, password, role, full_name: name, terms_accepted_at: new Date(), terms_version: 'staff' });

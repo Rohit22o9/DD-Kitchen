@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const env = require('../config/env');
+const { PERMISSION_KEYS, effectivePermissions } = require('../config/permissions');
 
 const documentSchema = new mongoose.Schema(
   {
@@ -21,6 +23,12 @@ const userSchema = new mongoose.Schema(
     abn: { type: String, trim: true, default: '' },
     phone: { type: String, trim: true, default: '', maxlength: 32 },
     role: { type: String, enum: ['hirer', 'staff_admin', 'super_admin'], default: 'hirer', index: true },
+    // staff_admin only. Absent means every staff permission (accounts created before permissions existed).
+    permissions: { type: [{ type: String, enum: PERMISSION_KEYS }], default: undefined },
+    // A disabled account cannot sign in and its open sessions stop working at once.
+    disabled_at: { type: Date },
+    disabled_reason: { type: String, default: '', maxlength: 300 },
+    last_login_at: { type: Date },
     // Bumped on password change: invalidates every token issued before it.
     token_version: { type: Number, default: 0 },
     terms_accepted_at: { type: Date },
@@ -45,12 +53,11 @@ const userSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-userSchema.pre('save', async function hashPassword(next) {
-  if (!this.isModified('password')) return next();
-  this.password = await bcrypt.hash(this.password, 12);
-  return next();
+userSchema.pre('save', async function hashPassword() {
+  if (this.isModified('password')) this.password = await bcrypt.hash(this.password, env.BCRYPT_ROUNDS);
 });
 
+userSchema.index({ role: 1, createdAt: -1 });
 userSchema.index({ reset_token_hash: 1 }, { sparse: true });
 userSchema.index({ verify_token_hash: 1 }, { sparse: true });
 
@@ -75,6 +82,9 @@ userSchema.methods.toSafeJSON = function toSafeJSON() {
     terms_version: this.terms_version,
     food_safety_cert_name: docs.food_safety_cert?.filename,
     liability_insurance_name: docs.liability_insurance?.filename,
+    disabled: Boolean(this.disabled_at),
+    permissions: this.role === 'hirer' ? undefined : effectivePermissions(this),
+    last_login_at: this.last_login_at?.toISOString(),
     created_at: this.createdAt ? this.createdAt.toISOString() : undefined,
   };
 };

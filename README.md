@@ -1,4 +1,4 @@
-# Daily Drop — Commercial Kitchen & Storage Platform (v2, hardened)
+# Daily Drop: commercial kitchen and storage bookings
 
 Booking platform for Daily Drop Commercial Kitchens, Victoria Park, Perth WA.
 
@@ -6,7 +6,11 @@ Booking platform for Daily Drop Commercial Kitchens, Victoria Park, Perth WA.
 - **Backend:** Node.js + Express + MongoDB (Mongoose), layered as routes → controllers → services → models (`/backend`)
 - **Integrations:** Google Sheets reporting + customer emails via a secret-protected Apps Script webhook; optional Gemini finance assistant (server-side only)
 
-This is a hardened rewrite of the original prototype. Every issue from the production-readiness review is listed in **[FIXES.md](FIXES.md)** with the change that fixed it and the test that proves it.
+More detail:
+
+- **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**: go-live checklist, backups, monitoring, migrations and rollback
+- **[docs/QUALITY_REPORT.md](docs/QUALITY_REPORT.md)**: the December 2026 audit, what changed, test results and what is still open
+- **[FIXES.md](FIXES.md)**: the earlier v1 to v2 fixes
 
 ---
 
@@ -21,7 +25,8 @@ This is a hardened rewrite of the original prototype. Every issue from the produ
 | Holds | New requests hold their slot for `BOOKING_HOLD_HOURS` (default 48) or until the shift starts. Unpaid holds expire automatically and free the slot. |
 | Payments | Bank transfer / PayID. Staff record a payment (with the bank reference); that marks the tax invoice paid, confirms the booking and issues a per-booking door code shown only to that customer. |
 | Tax invoices | Persisted, sequential (`INV-2026-00001`), never renumbered. Seller name/ABN snapshotted at issue, issue date = actual date of issue, GST per line, refundable bond shown separately and excluded from GST. Buyer ABN printed only if the customer gave a valid one. |
-| Roles | `hirer`, `staff_admin`, `super_admin` — stored on the user record and re-read from the database on every request. Finance routes are super-admin only. |
+| Roles | `hirer`, `staff_admin`, `super_admin`, stored on the user record and re-read from the database on every request. Staff also have per-area permissions (`backend/src/config/permissions.js`). Finance, staff accounts, the audit log and system pages are super admin only. |
+| Audit log | Staff sign-ins and every change staff make are recorded with who, what and when. The API has no way to edit or delete entries. |
 | Sheets/email sync | Transactional outbox: jobs are written in the same transaction as the booking, then delivered by a background worker with timeouts, retries and backoff. Requests never wait on Google. |
 
 ---
@@ -44,23 +49,25 @@ npm install
 npm run dev                   # http://localhost:5173  (proxies /api to :8000)
 ```
 
-Portals: `http://localhost:5173/#admin` (staff), `#superadmin` (finance), `#customer` (hirers).
+Areas: `http://localhost:5173/#admin` (staff and super admins, one console that shows what each account may use) and `#customer` (customers).
 
 > With `USE_IN_MEMORY_DB=true` the first start downloads a MongoDB binary and data is lost on restart. For persistent local data point `MONGODB_URI` at a replica set (Atlas free tier works).
 
 ### Tests
 
 ```bash
-cd backend && npm test                 # 54 tests against a real MongoDB replica set
-cd frontend && npm run build && npm run lint
+cd backend && npm test            # API tests against a real, throwaway MongoDB replica set
 
-# UI smoke tests: mount the real app against a running API
-SMOKE_API=http://127.0.0.1:8000/api \
-SMOKE_STAFF='staff@example.test:<password>' SMOKE_DIRECTOR='director@example.test:<password>' \
-  npx vitest run
+cd frontend
+npm run lint
+npm test                          # unit and component tests
+npm run test:e2e                  # the production build in a real browser, with its own API, database and mail catcher
 ```
 
-CI (`.github/workflows/ci.yml`) runs all three on every push and pull request.
+The browser tests need a browser once: `npx playwright install chromium`, or set `PW_CHANNEL=chrome` (or `msedge`) to
+use the one already installed. No test reads `MONGODB_URI` from your `.env`; each run creates its own database.
+
+CI (`.github/workflows/ci.yml`) runs all of these on every pull request and on every push to `main`.
 
 ---
 
@@ -99,6 +106,8 @@ Or deploy `/backend` (a `Dockerfile` is included) to any Node host — Railway, 
 | `REQUIRE_EMAIL_VERIFICATION` | `true` to block bookings until the email is confirmed (needs SMTP or webhook) |
 | `ENCRYPTION_KEY` | 32+ random chars; encrypts 2FA secrets |
 | `RATE_LIMIT_STORE` | `mongo` (default in production) shares limits across instances |
+| `ADMIN_NOTIFY_EMAIL` | Optional. Staff inbox told about new requests and enquiries |
+| `ALERT_WEBHOOK_URL` | Optional. Slack, Teams or Discord webhook told about crashes and undeliverable email |
 
 The server refuses to start if a required value is missing or invalid.
 
@@ -119,22 +128,7 @@ Either host `/frontend/dist` anywhere static (Netlify, Vercel, S3/CloudFront, Pa
 
 ---
 
-## Before going live — operational checklist
-
-- [ ] Change the physical keypad code if `4892#` was ever real (it was published in the original repo).
-- [ ] Archive the old Apps Script deployment and rotate any Gemini key that was ever set in the old frontend.
-- [ ] Confirm `SELLER_ABN`, legal name and `PAYMENT_*` details with the business's accountant/bank.
-- [ ] Have the Terms & Conditions and privacy policy reviewed; bump `TERMS_VERSION` when they change.
-- [ ] Program door codes: the API issues a random 6-digit code per paid booking (or staff can set one). Either enter it on the keypad or integrate the keypad's API.
-- [ ] Set up Atlas backups and an uptime monitor on `/api/health`.
-- [ ] Configure SMTP with SPF/DKIM for the sender domain, then turn on `REQUIRE_EMAIL_VERIFICATION`.
-
-## Staff features
-
-- **Approvals:** set a door code and payment reference when approving; reject or cancel storage requests.
-- **Finance portal:** mark paid, **Refund** (issues an adjustment note), **Settle** bonds, **Import bank CSV** to reconcile payments.
-- **Settings:** edit kitchen packages, set up two-factor.
-- **Customers:** searchable directory of real accounts.
+The go-live checklist is in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Project layout
 
@@ -148,11 +142,16 @@ backend/
     controllers/               HTTP layer only
     services/                  booking, storage, pricing, invoices, outbox, Gemini, documents, jobs
     models/                    Mongoose schemas (Booking, BookingSlot, Invoice, Counter, OutboxJob, ...)
-    scripts/                   create-admin, seed:demo, migrate:v2
+    scripts/                   create-admin, seed:demo, migrate:v2, scrub:outbox
   test/                        node:test + supertest against a real replica set
 frontend/
   src/services/api.ts          thin typed API client (no local database, no secrets)
-  src/components/              UI
-  src/__tests__/               UI smoke tests
+  src/site/                    public website and booking form
+  src/customer/                customer area
+  src/staff/                   staff and super admin console
+  src/ui/                      shared buttons, forms, tables, dialogs
+  src/__tests__/               unit and component tests
+  e2e/                         browser tests
+design-assets/                 original photos and logos (not shipped)
 google-apps-script.js          Sheets/email webhook (secret-protected, no data over GET)
 ```

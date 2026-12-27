@@ -4,9 +4,12 @@ const User = require('../models/User');
 const Booking = require('../models/Booking');
 const StorageBooking = require('../models/StorageBooking');
 const Invoice = require('../models/Invoice');
+const Enquiry = require('../models/Enquiry');
 const AdjustmentNote = require('../models/AdjustmentNote');
 const crypto = require('crypto');
-const { signToken, isAdmin } = require('../middlewares/auth');
+const { signToken, isAdmin, needsTwoFactorSetup, revokeCurrentToken } = require('../middlewares/auth');
+const audit = require('../services/auditService');
+const { passwordProblem } = require('../utils/passwordPolicy');
 const outbox = require('../services/outboxService');
 const { email: emailJob } = require('../services/syncPayloads');
 const totp = require('../utils/totp');
@@ -15,17 +18,32 @@ const { HttpError } = require('../utils/httpError');
 const documents = require('../services/documentService');
 const { asyncHandler, unauthorized, forbidden, conflict, badRequest, notFound } = require('../utils/httpError');
 const { formatAbn } = require('../utils/abn');
-const logger = require('../utils/logger');
 
 // Compared against when the email doesn't exist, so response time doesn't reveal which emails are registered.
-const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
+const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', env.BCRYPT_ROUNDS);
 
 const authResponse = (user) => ({
   access_token: signToken(user),
   token_type: 'bearer',
   user: user.toSafeJSON(),
-  two_factor_setup_required: Boolean(env.REQUIRE_ADMIN_2FA && isAdmin(user) && !user.totp_enabled),
+  two_factor_setup_required: needsTwoFactorSetup(user),
 });
+
+const assertPassword = (password, person) => {
+  const problem = passwordProblem(password, person);
+  if (problem) throw badRequest(problem, [{ field: 'password', message: problem }]);
+};
+
+/**
+ * Attach bookings made by staff before this person had an account. Only called
+ * once the email address is proven, so nobody can claim someone else's records.
+ */
+const linkEarlierRecords = (user) =>
+  user.role !== 'hirer'
+    ? null
+    : Promise.all([Booking, StorageBooking].map((M) => M.updateMany({ user: null, email: user.email }, { user: user._id }))).then(() =>
+        Invoice.updateMany({ user: null, 'buyer.email': user.email, kind: { $ne: 'custom' } }, { user: user._id })
+      );
 
 const newToken = () => crypto.randomBytes(32).toString('hex');
 
@@ -40,6 +58,7 @@ const sendVerification = async (user) => {
 
 const signup = asyncHandler(async (req, res) => {
   const { full_name, email, password, business_name, abn, phone } = req.body;
+  assertPassword(password, { email, full_name });
   if (await User.exists({ email })) throw conflict('An account with this email already exists. Please log in.');
   const user = await User.create({
     full_name,
@@ -61,6 +80,7 @@ const verifyCredentials = async (email, password, otp) => {
   const user = await User.findOne({ email }).select('+password +totp_secret +totp_last_step');
   const ok = await bcrypt.compare(String(password), user ? user.password : DUMMY_HASH);
   if (!user || !ok) throw unauthorized('Invalid email or password.');
+  if (user.disabled_at) throw forbidden('This account has been disabled. Please contact Daily Drop.');
   if (user.totp_enabled) {
     if (!otp) throw new HttpError(401, 'Enter the 6-digit code from your authenticator app.', { otp_required: true });
     const step = totp.verify(open(user.totp_secret), otp, { lastUsedStep: user.totp_last_step });
@@ -69,18 +89,31 @@ const verifyCredentials = async (email, password, otp) => {
     const claimed = await User.updateOne({ _id: user._id, totp_last_step: { $lt: step } }, { totp_last_step: step });
     if (!claimed.modifiedCount) throw new HttpError(401, 'That authenticator code was already used.', { otp_required: true });
   }
+  await User.updateOne({ _id: user._id }, { last_login_at: new Date() });
   return user;
 };
 
 const login = asyncHandler(async (req, res) => {
   const user = await verifyCredentials(req.body.email, req.body.password, req.body.otp);
+  if (isAdmin(user)) await audit.record(req, { actor: user, action: 'auth.login', entity_type: 'staff', entity_id: user._id, summary: 'Signed in' });
   res.json(authResponse(user));
+});
+
+/** End this session on the server, not just in the browser. */
+const logout = asyncHandler(async (req, res) => {
+  await revokeCurrentToken(req);
+  res.json({ success: true });
+});
+
+const logoutEverywhere = asyncHandler(async (req, res) => {
+  await User.updateOne({ _id: req.user._id }, { $inc: { token_version: 1 } });
+  res.json({ success: true, message: 'Signed out on every device.' });
 });
 
 /** Always answers the same way, so it can't be used to find out which emails have accounts. */
 const forgotPassword = asyncHandler(async (req, res) => {
   const user = await User.findOne({ email: req.body.email });
-  if (user) {
+  if (user && !user.disabled_at) {
     const token = newToken();
     user.reset_token_hash = sha256(token);
     user.reset_token_expires = new Date(Date.now() + 3600 * 1000);
@@ -95,13 +128,17 @@ const forgotPassword = asyncHandler(async (req, res) => {
 
 const resetPassword = asyncHandler(async (req, res) => {
   const user = await User.findOne({ reset_token_hash: sha256(req.body.token), reset_token_expires: { $gt: new Date() } });
-  if (!user) throw new HttpError(400, 'This reset link has expired or was already used. Request a new one.');
+  if (!user || user.disabled_at) throw new HttpError(400, 'This reset link has expired or was already used. Request a new one.');
+  assertPassword(req.body.new_password, user);
   user.password = req.body.new_password;
   user.token_version = (user.token_version || 0) + 1; // sign out everywhere
   user.reset_token_hash = undefined;
   user.reset_token_expires = undefined;
   if (!user.email_verified_at) user.email_verified_at = new Date(); // they proved they own the inbox
   await user.save();
+  await linkEarlierRecords(user);
+  await outbox.enqueue('send_email', emailJob(user.email, 'password_changed', { full_name: user.full_name }));
+  if (isAdmin(user)) await audit.record(req, { actor: user, action: 'auth.password_reset', entity_type: 'staff', entity_id: user._id, summary: 'Set a new password from an emailed link' });
   // Accounts with 2FA still need their code at the next login, so don't hand out a session here.
   if (user.totp_enabled) return res.json({ success: true, message: 'Password changed. Log in with your new password and authenticator code.' });
   return res.json({ success: true, ...authResponse(user) });
@@ -114,6 +151,7 @@ const verifyEmail = asyncHandler(async (req, res) => {
   user.verify_token_hash = undefined;
   user.verify_token_expires = undefined;
   await user.save();
+  await linkEarlierRecords(user);
   res.json({ success: true, user: user.toSafeJSON() });
 });
 
@@ -145,6 +183,7 @@ const enable2fa = asyncHandler(async (req, res) => {
   user.totp_last_step = step;
   user.token_version = (user.token_version || 0) + 1;
   await user.save();
+  if (isAdmin(user)) await audit.record(req, { action: 'auth.2fa_enabled', entity_type: 'staff', entity_id: user._id, summary: 'Turned on two-factor authentication' });
   res.json({ success: true, ...authResponse(user) });
 });
 
@@ -152,14 +191,15 @@ const disable2fa = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user._id).select('+password +totp_secret +totp_last_step');
   if (!user.totp_enabled) return res.json({ success: true, user: user.toSafeJSON() });
   if (env.REQUIRE_ADMIN_2FA && isAdmin(user)) throw new HttpError(403, 'Two-factor authentication is required for staff accounts.');
-  if (!(await user.comparePassword(req.body.password))) throw unauthorized('Password is incorrect.');
+  if (!(await user.comparePassword(req.body.password))) throw badRequest('Password is incorrect.');
   if (totp.verify(open(user.totp_secret), req.body.code, { lastUsedStep: user.totp_last_step }) === null) {
-    throw unauthorized('That authenticator code is wrong.');
+    throw badRequest('That authenticator code is wrong.');
   }
   user.totp_enabled = false;
   user.totp_secret = undefined;
   user.token_version = (user.token_version || 0) + 1;
   await user.save();
+  if (isAdmin(user)) await audit.record(req, { action: 'auth.2fa_disabled', entity_type: 'staff', entity_id: user._id, summary: 'Turned off two-factor authentication' });
   return res.json({ success: true, ...authResponse(user) });
 });
 
@@ -168,6 +208,7 @@ const adminLoginFor = (roles) =>
   asyncHandler(async (req, res) => {
     const user = await verifyCredentials(req.body.email, req.body.password, req.body.otp);
     if (!roles.includes(user.role)) throw forbidden('This account does not have access to this portal.');
+    await audit.record(req, { actor: user, action: 'auth.login', entity_type: 'staff', entity_id: user._id, summary: 'Signed in to the staff portal' });
     const out = authResponse(user);
     res.json({ ...out, username: user.email, role: user.role });
   });
@@ -186,10 +227,14 @@ const updateProfile = asyncHandler(async (req, res) => {
 
 const changePassword = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user._id).select('+password');
-  if (!(await user.comparePassword(req.body.current_password))) throw unauthorized('Current password is incorrect.');
+  // 400, not 401: the session is fine, so the website must not sign the person out.
+  if (!(await user.comparePassword(req.body.current_password))) throw badRequest('Current password is incorrect.');
+  assertPassword(req.body.new_password, user);
   user.password = req.body.new_password;
   user.token_version = (user.token_version || 0) + 1;
   await user.save();
+  await outbox.enqueue('send_email', emailJob(user.email, 'password_changed', { full_name: user.full_name }));
+  if (isAdmin(user)) await audit.record(req, { action: 'auth.password_changed', entity_type: 'staff', entity_id: user._id, summary: 'Changed own password' });
   res.json(authResponse(user));
 });
 
@@ -217,6 +262,27 @@ const myInvoices = asyncHandler(async (req, res) => {
   );
 });
 
+/** Everything we hold about the signed-in customer, as one file (Australian Privacy Principle 12: access). */
+const exportMyData = asyncHandler(async (req, res) => {
+  const mine = { user: req.user._id };
+  const [bookings, storage, invoices, enquiries] = await Promise.all([
+    Booking.find(mine).sort({ start_at: -1 }),
+    StorageBooking.find(mine).sort({ start_date: -1 }),
+    Invoice.find(mine).sort({ createdAt: -1 }),
+    // Enquiries are matched by email, so only once the address is proven.
+    req.user.email_verified_at ? Enquiry.find({ email: req.user.email }).sort({ createdAt: -1 }) : [],
+  ]);
+  res.setHeader('Content-Disposition', 'attachment; filename="daily-drop-my-data.json"');
+  res.json({
+    exported_at: new Date().toISOString(),
+    account: req.user.toSafeJSON(),
+    kitchen_bookings: bookings.map((b) => b.toPublicShape()),
+    storage_bookings: storage.map((s) => s.toPublicShape()),
+    invoices: invoices.map((i) => i.toPublicShape()),
+    enquiries: enquiries.map((e) => e.toPublicShape()),
+  });
+});
+
 const uploadDocument = asyncHandler(async (req, res) => {
   const { kind } = req.params;
   if (!documents.KINDS.includes(kind)) throw notFound('Unknown document type.');
@@ -234,7 +300,7 @@ const uploadDocument = asyncHandler(async (req, res) => {
 });
 
 const sendDocument = (user, kind, res) => {
-  const doc = user?.documents?.[kind];
+  const doc = documents.KINDS.includes(kind) ? user?.documents?.[kind] : null;
   if (!doc) throw notFound('Document not found.');
   res.setHeader('Content-Type', doc.content_type);
   res.setHeader('Content-Disposition', `attachment; filename="${doc.filename.replace(/"/g, '')}"`);
@@ -246,12 +312,12 @@ const downloadMyDocument = asyncHandler(async (req, res) => sendDocument(req.use
 
 const downloadUserDocument = asyncHandler(async (req, res) => {
   const user = await User.findById(req.params.userId);
-  if (user?.documents?.[req.params.kind]) {
-    logger.info('[audit] admin downloaded compliance document', {
-      request_id: req.id,
-      admin_id: req.user._id.toString(),
-      target_user_id: user._id.toString(),
-      kind: req.params.kind,
+  if (documents.KINDS.includes(req.params.kind) && user?.documents?.[req.params.kind]) {
+    await audit.record(req, {
+      action: 'customer.document_downloaded',
+      entity_type: 'customer',
+      entity_id: user._id,
+      summary: `Downloaded the ${req.params.kind.replace(/_/g, ' ')} of ${user.full_name}`,
     });
   }
   sendDocument(user, req.params.kind, res);
@@ -260,6 +326,10 @@ const downloadUserDocument = asyncHandler(async (req, res) => {
 module.exports = {
   signup,
   login,
+  logout,
+  logoutEverywhere,
+  exportMyData,
+  newToken,
   forgotPassword,
   resetPassword,
   verifyEmail,

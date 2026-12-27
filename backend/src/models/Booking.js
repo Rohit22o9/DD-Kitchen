@@ -43,6 +43,11 @@ const bookingSchema = new mongoose.Schema(
     paid_at: { type: Date },
     hold_expires_at: { type: Date },
 
+    // Set when the customer says they have sent the transfer; staff still check the bank.
+    payment_notified_at: { type: Date },
+    payment_notified_reference: { type: String, default: '', maxlength: 120 },
+    status_reason: { type: String, default: '', maxlength: 500 }, // why it was rejected or cancelled
+
     // Door code: never returned by default; see toCustomerJSON / toAdminJSON.
     access_code: { type: String, select: false },
     admin_notes: { type: String, default: '', maxlength: 2000 },
@@ -51,6 +56,9 @@ const bookingSchema = new mongoose.Schema(
     series_id: { type: String, index: true, sparse: true }, // recurring bookings share one id
     terms_version: { type: String },
     terms_accepted_at: { type: Date },
+    terms_accepted_via: { type: String, enum: ['online', 'staff'], default: 'online' },
+    created_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, // staff member, when booked on the customer's behalf
+    rescheduled_at: { type: Date },
   },
   { timestamps: true }
 );
@@ -58,6 +66,8 @@ const bookingSchema = new mongoose.Schema(
 bookingSchema.index({ status: 1, start_at: 1 });
 bookingSchema.index({ status: 1, payment_status: 1, hold_expires_at: 1 });
 bookingSchema.index({ booking_date: 1, status: 1 });
+bookingSchema.index({ start_at: -1 });
+bookingSchema.index({ email: 1 });
 
 bookingSchema.methods.toPublicShape = function toPublicShape({ includeAccessCode = false, admin = false } = {}) {
   const o = {
@@ -94,6 +104,9 @@ bookingSchema.methods.toPublicShape = function toPublicShape({ includeAccessCode
     payment_method: this.payment_method,
     paid_at: this.paid_at?.toISOString(),
     hold_expires_at: this.hold_expires_at?.toISOString(),
+    payment_notified_at: this.payment_notified_at?.toISOString(),
+    status_reason: this.status_reason || undefined,
+    refund_due: this.payment_status === 'paid' && ['cancelled', 'rejected'].includes(this.status),
     series_id: this.series_id,
     created_at: this.createdAt?.toISOString(),
   };
@@ -101,6 +114,9 @@ bookingSchema.methods.toPublicShape = function toPublicShape({ includeAccessCode
     o.admin_notes = this.admin_notes;
     o.payment_reference = this.payment_reference;
     o.user_id = this.user?.toString();
+    o.payment_notified_reference = this.payment_notified_reference || undefined;
+    o.booked_by_staff = Boolean(this.created_by);
+    o.has_invoice = Boolean(this.invoice);
   }
   if (includeAccessCode && this.access_code) o.access_code = this.access_code;
   return o;

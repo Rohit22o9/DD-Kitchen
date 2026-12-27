@@ -1,5 +1,6 @@
 const env = require('../config/env');
 const logger = require('../utils/logger');
+const { alert } = require('../services/alertService');
 
 const notFoundHandler = (req, res) => {
   res.status(404).json({ success: false, error: 'Route not found.', request_id: req.id });
@@ -32,7 +33,9 @@ const errorHandler = (err, req, res, next) => {
   }
 
   if (status >= 500) {
-    logger.error(`[${req.id}] ${req.method} ${req.originalUrl}`, err);
+    const path = req.originalUrl.split('?')[0];
+    logger.error(`[${req.id}] ${req.method} ${path}`, err);
+    alert(`${status} on ${req.method} ${path} (${err.name || 'Error'}), request ${req.id}`);
   }
 
   const body = { success: false, error: message, request_id: req.id };

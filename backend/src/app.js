@@ -32,16 +32,23 @@ const createApp = () => {
       maxAge: 600,
     })
   );
-  // Bank statement CSVs can be larger than normal requests.
-  app.use('/api/invoices/reconcile', express.json({ limit: '3mb' }));
-  app.use(express.json({ limit: '100kb' }));
+  // Count requests before reading their bodies. Responses can hold personal data, so nothing is cached.
+  app.use('/api', globalLimiter, (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+  // Bank statement uploads are bigger; that route has its own parser, behind its super admin check.
+  const json = express.json({ limit: '100kb' });
+  app.use((req, res, next) => (req.path === '/api/invoices/reconcile' ? next() : json(req, res, next)));
 
   if (!env.isTest) {
     morgan.token('id', (req) => req.id);
-    app.use(morgan(env.isProd ? ':id :remote-addr :method :url :status :res[content-length] - :response-time ms' : 'dev'));
+    // Path only: search terms in the query string can contain names and emails.
+    morgan.token('path', (req) => req.originalUrl.split('?')[0]);
+    app.use(morgan(env.isProd ? '{"level":"http","request_id":":id","method":":method","path":":path","status"::status,"ms"::response-time}' : 'dev'));
   }
 
-  app.use('/api', globalLimiter, routes);
+  app.use('/api', routes);
   app.get('/', (req, res) => res.json({ service: 'Daily Drop Kitchen API', health: '/api/health' }));
   app.use(notFoundHandler);
   app.use(errorHandler);

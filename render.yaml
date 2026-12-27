@@ -45,6 +45,10 @@ services:
         sync: false
       - key: EMAIL_FROM
         sync: false
+      - key: ADMIN_NOTIFY_EMAIL # staff inbox told about new requests
+        sync: false
+      - key: ALERT_WEBHOOK_URL # optional: Slack, Teams or Discord webhook for crash alerts
+        sync: false
       - key: GOOGLE_SHEET_WEBHOOK_URL
         sync: false
       - key: GOOGLE_SHEET_WEBHOOK_SECRET
@@ -73,3 +77,23 @@ services:
       - path: /*
         name: Referrer-Policy
         value: strict-origin-when-cross-origin
+      # The page carries its own content security policy. These can only be set as headers.
+      - path: /*
+        name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - path: /*
+        name: Content-Security-Policy
+        value: frame-ancestors 'none'
+      - path: /*
+        name: Permissions-Policy
+        value: camera=(), microphone=(), geolocation=(), payment=()
+      # File names change with their content, so they can be kept for a year. index.html is always checked.
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+      - path: /index.html
+        name: Cache-Control
+        value: no-cache
+      - path: /
+        name: Cache-Control
+        value: no-cache

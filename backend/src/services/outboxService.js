@@ -3,9 +3,21 @@ const OutboxJob = require('../models/OutboxJob');
 const logger = require('../utils/logger');
 const { render } = require('./emailTemplates');
 const { sendSmtp } = require('./mailer');
+const { alert } = require('./alertService');
 
 const MAX_ATTEMPTS = 10;
 const REQUEST_TIMEOUT_MS = 8000;
+
+// These emails carry one-time links, so their bodies are never kept, even when delivery fails.
+const ONE_TIME_LINKS = ['password_reset', 'verify_email', 'staff_invite'];
+
+const maskEmail = (to) => String(to || '').replace(/^(.).*(@.*)$/, '$1***$2');
+
+/** What is kept of a job once it no longer needs sending: enough to trace it, no personal data. */
+const scrubPayload = (job) =>
+  job.type === 'send_email'
+    ? { to: maskEmail(job.payload?.to), template: job.payload?.template, subject: job.payload?.subject }
+    : { reference_code: job.payload?.row?.reference_code };
 
 let timer = null;
 let running = false;
@@ -78,7 +90,7 @@ const processDueJobs = async (limit = 20) => {
         ],
       },
       { $set: { status: 'processing', locked_until: new Date(now.getTime() + 60000) }, $inc: { attempts: 1 } },
-      { new: true, sort: { next_attempt_at: 1 } }
+      { returnDocument: 'after', sort: { next_attempt_at: 1 } }
     );
     if (!job) break;
     processed += 1;
@@ -86,11 +98,21 @@ const processDueJobs = async (limit = 20) => {
       await deliver(job);
       job.status = 'done';
       job.last_error = undefined;
+      job.completed_at = new Date();
+      job.payload = scrubPayload(job);
+      job.scrubbed = true;
     } catch (err) {
       const backoff = Math.min(60 * 60 * 1000, 30000 * 2 ** (job.attempts - 1));
       job.status = job.attempts >= MAX_ATTEMPTS ? 'failed' : 'pending';
       job.next_attempt_at = new Date(Date.now() + backoff);
       job.last_error = err.message.slice(0, 500);
+      if (job.status === 'failed') {
+        if (ONE_TIME_LINKS.includes(job.payload?.template)) {
+          job.payload = scrubPayload(job);
+          job.scrubbed = true;
+        }
+        alert(`a ${job.type} job failed ${MAX_ATTEMPTS} times and has stopped retrying`);
+      }
       logger.warn(`[outbox] job ${job._id} (${job.type}) attempt ${job.attempts} failed: ${job.last_error}`);
     }
     job.locked_until = undefined;
@@ -120,4 +142,13 @@ const stop = () => {
   timer = null;
 };
 
-module.exports = { enqueue, processDueJobs, start, stop };
+/** Put failed jobs back in the queue. Jobs whose body has been removed cannot be sent again. */
+const retryFailed = async (id) => {
+  const res = await OutboxJob.updateMany(
+    { status: 'failed', scrubbed: { $ne: true }, ...(id ? { _id: id } : {}) },
+    { status: 'pending', attempts: 0, next_attempt_at: new Date() }
+  );
+  return res.modifiedCount;
+};
+
+module.exports = { enqueue, processDueJobs, retryFailed, scrubPayload, maskEmail, start, stop };

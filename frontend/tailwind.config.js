@@ -1,9 +1,6 @@
 /** @type {import('tailwindcss').Config} */
 export default {
-  content: [
-    "./index.html",
-    "./src/**/*.{js,ts,jsx,tsx}",
-  ],
+  content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
       colors: {
@@ -12,26 +9,18 @@ export default {
           'forest-dark': '#182E1B',
           'forest-light': '#365D3B',
           orange: '#ED8533',
-          'orange-hover': '#DA7424',
+          'orange-hover': '#E07621',
+          'orange-text': '#A34E0B', // orange that is readable as text on white
           'orange-light': '#FDF3EB',
           mint: '#EBF5EE',
-          'mint-subtle': '#F4FAF6',
-          'mint-border': '#D8E5DC',
           cream: '#FAFCF9',
           dark: '#152217',
-          muted: '#5A6E5E',
-        }
+          muted: '#55685A',
+        },
+        line: '#DFE7E1',
       },
-      fontFamily: {
-        sans: ['Plus Jakarta Sans', 'Inter', 'system-ui', 'sans-serif'],
-      },
-      boxShadow: {
-        'soft-sm': '0 2px 8px -2px rgba(22, 38, 25, 0.06)',
-        'soft': '0 8px 30px -4px rgba(22, 38, 25, 0.08)',
-        'soft-lg': '0 16px 40px -6px rgba(22, 38, 25, 0.12)',
-        'glow-orange': '0 0 25px -4px rgba(237, 133, 51, 0.35)',
-        'glow-green': '0 0 25px -4px rgba(38, 67, 41, 0.25)',
-      }
+      fontFamily: { sans: ['"Plus Jakarta Sans Variable"', 'system-ui', '-apple-system', '"Segoe UI"', 'sans-serif'] },
+      boxShadow: { card: '0 1px 2px rgba(22, 38, 25, 0.05)', pop: '0 12px 32px -8px rgba(22, 38, 25, 0.22)' },
     },
   },
   plugins: [],
