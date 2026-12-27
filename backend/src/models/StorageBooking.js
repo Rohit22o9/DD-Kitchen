@@ -31,6 +31,9 @@ const storageBookingSchema = new mongoose.Schema(
     payment_reference: { type: String, default: '' },
     paid_at: { type: Date },
     hold_expires_at: { type: Date },
+    payment_notified_at: { type: Date },
+    payment_notified_reference: { type: String, default: '', maxlength: 120 },
+    status_reason: { type: String, default: '', maxlength: 500 },
     access_code: { type: String, select: false },
     special_requirements: { type: String, default: '', maxlength: 2000 },
     admin_notes: { type: String, default: '', maxlength: 2000 },
@@ -42,6 +45,8 @@ const storageBookingSchema = new mongoose.Schema(
 );
 
 storageBookingSchema.index({ bay_number: 1, status: 1, start_date: 1, occupied_until: 1 });
+storageBookingSchema.index({ start_date: -1 });
+storageBookingSchema.index({ email: 1 });
 storageBookingSchema.index({ status: 1, payment_status: 1, hold_expires_at: 1 });
 
 storageBookingSchema.methods.toPublicShape = function toPublicShape({ includeAccessCode = false, admin = false } = {}) {
@@ -70,12 +75,16 @@ storageBookingSchema.methods.toPublicShape = function toPublicShape({ includeAcc
     payment_method: this.payment_method,
     paid_at: this.paid_at?.toISOString(),
     hold_expires_at: this.hold_expires_at?.toISOString(),
+    payment_notified_at: this.payment_notified_at?.toISOString(),
+    status_reason: this.status_reason || undefined,
+    refund_due: this.payment_status === 'paid' && ['cancelled', 'rejected'].includes(this.status),
     special_requirements: this.special_requirements,
     created_at: this.createdAt?.toISOString(),
   };
   if (admin) {
     o.admin_notes = this.admin_notes;
     o.payment_reference = this.payment_reference;
+    o.payment_notified_reference = this.payment_notified_reference || undefined;
   }
   if (includeAccessCode && this.access_code) o.access_code = this.access_code;
   return o;

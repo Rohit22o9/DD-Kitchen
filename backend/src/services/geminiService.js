@@ -1,8 +1,9 @@
 /**
  * Finance assistant for super admins. Runs server-side only: the API key
  * never reaches the browser. The admin's question is passed as user content,
- * separate from the system instruction, and the model only sees aggregates
- * plus outstanding invoice numbers and business names.
+ * separate from the system instruction, and the model only sees totals plus
+ * outstanding invoice numbers, amounts and due dates. Customer and business
+ * names stay on this server.
  */
 const env = require('../config/env');
 const logger = require('../utils/logger');
@@ -31,6 +32,8 @@ const rulesAnswer = (q, ctx) => {
   );
 };
 
+const withoutNames = (ctx) => ({ ...ctx, outstanding: ctx.outstanding.map(({ customer, business, ...rest }) => rest) });
+
 const ask = async (question, ctx) => {
   if (env.GEMINI_API_KEY) {
     try {
@@ -42,7 +45,7 @@ const ask = async (question, ctx) => {
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
             contents: [
-              { role: 'user', parts: [{ text: `DATA:\n${JSON.stringify(ctx)}` }] },
+              { role: 'user', parts: [{ text: `DATA:\n${JSON.stringify(withoutNames(ctx))}` }] },
               { role: 'user', parts: [{ text: `QUESTION:\n${String(question).slice(0, 1000)}` }] },
             ],
             generationConfig: { temperature: 0.2, maxOutputTokens: 400 },

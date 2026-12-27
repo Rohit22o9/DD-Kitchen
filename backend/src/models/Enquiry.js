@@ -15,12 +15,18 @@ const enquirySchema = new mongoose.Schema(
     registered_in_victoria_park: { type: Boolean, default: false },
     message: { type: String, required: true, maxlength: 5000 },
     status: { type: String, enum: ['new', 'contacted', 'quoted', 'closed'], default: 'new', index: true },
+    staff_notes: { type: String, default: '', maxlength: 2000 },
+    handled_by: { type: String, default: '' },
+    handled_at: { type: Date },
   },
   { timestamps: true }
 );
 
-enquirySchema.methods.toPublicShape = function toPublicShape() {
+enquirySchema.index({ createdAt: -1 });
+
+enquirySchema.methods.toPublicShape = function toPublicShape({ admin = false } = {}) {
   return {
+    ...(admin ? { staff_notes: this.staff_notes, handled_by: this.handled_by, handled_at: this.handled_at?.toISOString() } : {}),
     id: this._id.toString(),
     reference_code: this.reference_code,
     full_name: this.full_name,

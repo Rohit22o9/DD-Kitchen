@@ -3,7 +3,7 @@ const { STORAGE_PRICING, SLOT_MINUTES } = require('../config/constants');
 const KitchenConfig = require('../models/KitchenConfig');
 const Booking = require('../models/Booking');
 const bookingService = require('../services/bookingService');
-const { isAdmin } = require('../middlewares/auth');
+const { canActAsStaff } = require('../middlewares/auth');
 const { asyncHandler, notFound } = require('../utils/httpError');
 
 /** Public configuration: pricing, hours, contact and payment details from one place. */
@@ -32,6 +32,9 @@ const getConfig = asyncHandler(async (req, res) => {
     terms_version: env.TERMS_VERSION,
     seller: { legal_name: env.seller.legal_name, trading_name: env.seller.trading_name, abn: env.seller.abn },
     payment_details: env.paymentDetails,
+    // Lets the website say "we'll email you" only when that is true.
+    email_enabled: env.hasEmailChannel,
+    email_verification_required: env.REQUIRE_EMAIL_VERIFICATION,
   });
 });
 
@@ -53,7 +56,8 @@ const createBooking = asyncHandler(async (req, res) => {
 const getBookingByRef = asyncHandler(async (req, res) => {
   const b = await Booking.findOne({ reference_code: req.params.referenceCode }).select('+access_code');
   if (!b) throw notFound('Booking not found.');
-  const admin = isAdmin(req.user);
+  // Staff rights here need the same role, two-factor and permission checks as the staff routes.
+  const admin = canActAsStaff(req.user, 'bookings');
   bookingService.assertOwnerOrAdmin(req.user, b, admin);
   res.json(b.toPublicShape({ admin, includeAccessCode: admin || (b.status === 'confirmed' && b.payment_status === 'paid') }));
 });
@@ -72,4 +76,10 @@ const cancelBooking = asyncHandler(async (req, res) => {
   res.json(b.toPublicShape());
 });
 
-module.exports = { getConfig, getAvailability, getMonthAvailability, checkSlot, createBooking, createRecurring, getBookingByRef, cancelBooking };
+const paymentNotice = asyncHandler(async (req, res) => {
+  const b = await bookingService.notePaymentSent(Booking, req.user, req.params.referenceCode, req.body.reference);
+  res.json(b.toPublicShape());
+});
+
+module.exports = {
+  paymentNotice, getConfig, getAvailability, getMonthAvailability, checkSlot, createBooking, createRecurring, getBookingByRef, cancelBooking };

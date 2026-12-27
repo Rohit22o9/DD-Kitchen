@@ -6,8 +6,8 @@ const StorageBay = require('../models/StorageBay');
 const Invoice = require('../models/Invoice');
 const { quoteStorage } = require('./pricingService');
 const invoiceService = require('./invoiceService');
-const outbox = require('./outboxService');
-const { storageRow, email } = require('./syncPayloads');
+const notify = require('./notifications');
+const { changePaymentStatus } = require('./bookingService');
 const { perthToday, addDays, perthToUtc } = require('../utils/perthTime');
 const { storageRef, accessCode } = require('../utils/refCode');
 const { badRequest, conflict, notFound } = require('../utils/httpError');
@@ -73,6 +73,8 @@ const holdUntil = (startDate, now = new Date()) => {
 
 const createStorageBooking = async (user, input) => {
   assertDates(input);
+  const holds = await StorageBooking.countDocuments({ user: user._id, status: { $in: ['pending', 'approved'] }, payment_status: 'unpaid' });
+  if (holds >= env.MAX_UNPAID_HOLDS) throw conflict('You have too many unpaid storage bookings on hold. Pay for or cancel some first.');
   const quote = quoteStorage(input);
   await expireStorageHolds();
   await ensureBays();
@@ -113,20 +115,10 @@ const createStorageBooking = async (user, input) => {
         ],
         { session }
       );
-      await outbox.enqueue(
-        'upsert_storage',
-        {
-          row: storageRow(s),
-          email: email(s.email, 'storage_received', {
-            reference_code: s.reference_code,
-            full_name: s.full_name,
-            bay_number: s.bay_number,
-            start_date: s.start_date,
-            end_date: s.end_date,
-            total: toDollars(s.total_cents),
-            bond: toDollars(s.security_deposit_cents),
-          }),
-        },
+      await notify.storage(s, 'storage_received', { session });
+      await notify.staff(
+        'staff_new_storage',
+        { ...notify.storageData(s), customer: s.business_name || s.full_name, link: `${env.APP_URL}/#admin/storage?ref=${s.reference_code}` },
         session
       );
       return s;
@@ -180,56 +172,66 @@ const adminUpdateStorage = async (admin, idOrRef, changes) =>
     if (changes.admin_notes !== undefined) s.admin_notes = changes.admin_notes;
     if (changes.access_code) s.access_code = changes.access_code;
 
-    if (changes.payment_status && changes.payment_status !== s.payment_status) {
-      if (changes.payment_status === 'paid') {
-        await applyStoragePayment(s, { method: changes.payment_method, reference: changes.payment_reference }, admin, session);
-      } else if (changes.payment_status === 'refunded') {
-        if (s.payment_status !== 'paid') throw conflict('Only a paid booking can be marked refunded.');
-        s.payment_status = 'refunded';
-      } else {
-        throw conflict('A recorded payment cannot be reverted to unpaid. Mark it refunded instead.');
-      }
-    }
+    await changePaymentStatus(s, changes.payment_status, admin, () =>
+      applyStoragePayment(s, { method: changes.payment_method, reference: changes.payment_reference }, admin, session)
+    );
 
     const target = changes.status;
+    let invoice = null;
     if (target && target !== s.status) {
       if (!(STATUS_TRANSITIONS[s.status] || []).includes(target)) {
         throw conflict(`Cannot change a ${s.status} storage booking to ${target}.`);
       }
       if (target === 'confirmed' && s.payment_status !== 'paid') throw conflict('Record the payment before confirming.');
+      if (target === 'completed' && s.start_date > perthToday()) throw conflict('This storage booking has not started yet.');
       if (target === 'approved') {
-        await invoiceService.issueForStorage(s, { session, issuedBy: admin });
+        invoice = await invoiceService.issueForStorage(s, { session, issuedBy: admin });
         s.hold_expires_at = holdUntil(s.start_date);
       }
       if (target === 'rejected' || target === 'cancelled') {
         await voidInvoice(s, `Storage booking ${target}`, session);
         s.hold_expires_at = undefined;
+        s.status_reason = changes.reason || '';
       }
       if (target === 'confirmed' && !s.access_code) s.access_code = accessCode();
       s.status = target;
     }
     await s.save({ session });
-    await outbox.enqueue(
-      'upsert_storage',
-      {
-        row: storageRow(s),
-        email:
-          before !== s.status && ['approved', 'confirmed', 'rejected', 'cancelled'].includes(s.status)
-            ? email(s.email, `storage_${s.status}`, {
-                reference_code: s.reference_code,
-                full_name: s.full_name,
-                bay_number: s.bay_number,
-                start_date: s.start_date,
-                end_date: s.end_date,
-                total: toDollars(s.total_cents),
-                bond: toDollars(s.security_deposit_cents),
-              })
-            : undefined,
-      },
-      session
-    );
+    const template = before !== s.status && ['approved', 'confirmed', 'rejected', 'cancelled'].includes(s.status) ? `storage_${s.status}` : null;
+    await notify.storage(s, template, { session, extra: { ...notify.invoiceData(invoice), reason: s.status_reason } });
     return s;
   });
+
+const cancelByCustomer = async (user, ref) =>
+  withTxn(async (session) => {
+    const s = await StorageBooking.findOne({ reference_code: ref, user: user._id }).session(session);
+    if (!s) throw notFound('Storage booking not found.');
+    if (!['pending', 'approved'].includes(s.status) || s.payment_status !== 'unpaid') {
+      throw conflict('This storage booking can no longer be cancelled online. Please contact Daily Drop.');
+    }
+    s.status = 'cancelled';
+    s.status_reason = 'Cancelled by customer';
+    s.hold_expires_at = undefined;
+    await voidInvoice(s, 'Cancelled by customer', session);
+    await s.save({ session });
+    await notify.storage(s, 'storage_cancelled', { session });
+    return s;
+  });
+
+/** Leases are completed once their move-out date has passed. */
+const autoCompleteStorage = async () => {
+  if (!env.AUTO_COMPLETE_HOURS) return 0;
+  const due = await StorageBooking.find({ status: 'confirmed', payment_status: { $ne: 'unpaid' }, occupied_until: { $lt: perthToday() } }).limit(200);
+  let n = 0;
+  for (const s of due) {
+    const claimed = await StorageBooking.updateOne({ _id: s._id, status: 'confirmed' }, { status: 'completed' });
+    if (!claimed.modifiedCount) continue;
+    s.status = 'completed';
+    await notify.storage(s, null);
+    n += 1;
+  }
+  return n;
+};
 
 const expireStorageHolds = async (now = new Date()) => {
   const due = await StorageBooking.find({
@@ -249,7 +251,7 @@ const expireStorageHolds = async (now = new Date()) => {
       s.status = 'expired';
       await voidInvoice(s, 'Unpaid hold expired', session);
       await s.save({ session });
-      await outbox.enqueue('upsert_storage', { row: storageRow(s) }, session);
+      await notify.storage(s, 'storage_expired', { session });
       n += 1;
     });
   }
@@ -260,6 +262,8 @@ module.exports = {
   availability,
   createStorageBooking,
   adminUpdateStorage,
+  cancelByCustomer,
+  autoCompleteStorage,
   applyStoragePayment,
   expireStorageHolds,
   ensureBays,

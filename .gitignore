@@ -24,3 +24,8 @@ Thumbs.db
 extracted_assets/
 DD kitchen pics/
 *.HEIC
+
+# Browser test output
+frontend/dist-e2e/
+frontend/test-results/
+frontend/playwright-report/

@@ -32,10 +32,15 @@ const schema = z.object({
 
   JWT_SECRET: optionalString,
   JWT_EXPIRES_IN: z.string().default('8h'),
+  BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).optional(),
 
   CORS_ORIGINS: z.string().default('http://localhost:5173,http://127.0.0.1:5173'),
 
   BOOKING_HOLD_HOURS: z.coerce.number().min(0).default(48),
+  // Most unpaid holds one customer can have at once, so nobody can block out the whole calendar.
+  MAX_UNPAID_HOLDS: z.coerce.number().int().min(1).default(20),
+  // Confirmed bookings are marked completed this many hours after they end (0 = staff do it by hand).
+  AUTO_COMPLETE_HOURS: z.coerce.number().min(0).default(24),
   BOOKING_MAX_ADVANCE_DAYS: z.coerce.number().int().positive().default(365),
   TERMS_VERSION: z.string().default('2026-11'),
 
@@ -48,6 +53,10 @@ const schema = z.object({
   // When unset, emails go through the Google Apps Script webhook (if configured).
   SMTP_URL: optionalString,
   EMAIL_FROM: z.string().default('Daily Drop Kitchens <bookings@dailydrop.today>'),
+  // Staff inbox told about new bookings, storage requests and enquiries. Blank = no staff emails.
+  ADMIN_NOTIFY_EMAIL: optionalString,
+  // Error alerts (Slack/Teams/Discord-style incoming webhook). Blank = off.
+  ALERT_WEBHOOK_URL: optionalString,
   REQUIRE_EMAIL_VERIFICATION: bool(false),
   REQUIRE_ADMIN_2FA: bool(false),
   // Key for encrypting 2FA secrets at rest (32+ chars). Falls back to a key derived from JWT_SECRET.
@@ -97,6 +106,9 @@ if (!env.JWT_SECRET) {
   problems.push('JWT_SECRET must be at least 32 characters.');
 }
 
+env.BCRYPT_ROUNDS = env.BCRYPT_ROUNDS || (isTest ? 4 : 12);
+if (isProd && env.BCRYPT_ROUNDS < 10) problems.push('BCRYPT_ROUNDS must be at least 10 in production.');
+if (isProd && /\*/.test(env.CORS_ORIGINS)) problems.push('CORS_ORIGINS must list exact website addresses, not *.');
 if (isProd && !env.MONGODB_URI) problems.push('MONGODB_URI is required in production.');
 if (isProd && env.USE_IN_MEMORY_DB) problems.push('USE_IN_MEMORY_DB cannot be enabled in production.');
 

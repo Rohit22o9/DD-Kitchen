@@ -12,8 +12,7 @@ const KitchenConfig = require('../models/KitchenConfig');
 const Invoice = require('../models/Invoice');
 const { quoteKitchen } = require('./pricingService');
 const invoiceService = require('./invoiceService');
-const outbox = require('./outboxService');
-const { bookingRow, email } = require('./syncPayloads');
+const notify = require('./notifications');
 const {
   perthToUtc,
   utcToPerth,
@@ -105,6 +104,11 @@ const mergeSlots = (slots) => {
   return out;
 };
 
+const voidPendingInvoice = (booking, reason, session) =>
+  booking.invoice
+    ? Invoice.updateOne({ _id: booking.invoice, status: 'pending' }, { status: 'void', void_reason: reason, voided_at: new Date() }, { session })
+    : null;
+
 /** Expire unpaid holds whose deadline has passed and free their slots. */
 const expireHolds = async (now = new Date()) => {
   const due = await Booking.find({
@@ -124,19 +128,9 @@ const expireHolds = async (now = new Date()) => {
       if (!b.hold_expires_at || b.hold_expires_at > now) return;
       b.status = 'expired';
       await releaseSlots(b._id, session);
-      if (b.invoice) {
-        await Invoice.updateOne(
-          { _id: b.invoice, status: 'pending' },
-          { status: 'void', void_reason: 'Unpaid hold expired', voided_at: now },
-          { session }
-        );
-      }
+      await voidPendingInvoice(b, 'Unpaid hold expired', session);
       await b.save({ session });
-      await outbox.enqueue(
-        'upsert_booking',
-        { row: bookingRow(b), email: email(b.email, 'booking_expired', { reference_code: b.reference_code, booking_date: b.booking_date, start_time: b.start_time }) },
-        session
-      );
+      await notify.booking(b, 'booking_expired', { session });
       expired += 1;
     });
   }
@@ -164,6 +158,20 @@ const createRecurringSeries = async (user, input, meta = {}) => {
   return { series_id: seriesId, created, skipped };
 };
 
+const SLOT_TAKEN = 'Sorry — that time overlaps an another booking or a closed time. Please choose another time.';
+
+const claimSlots = (booking, session) =>
+  BookingSlot.insertMany(
+    enumerateSlots(booking.start_at, booking.end_at).map((slot_start) => ({ slot_start, kind: 'booking', booking: booking._id })),
+    { session, ordered: true }
+  );
+
+/**
+ * Create a booking. `user` is the customer's account, or null when staff book
+ * for someone without one (then input.email is used).
+ *  - meta.staff: the staff member booking on the customer's behalf
+ *  - meta.approve: issue the invoice straight away instead of waiting for review
+ */
 const createKitchenBooking = async (user, input, meta = {}) => {
   const config = await KitchenConfig.get();
   const quote = quoteKitchen(config, input.duration_hours);
@@ -174,17 +182,24 @@ const createKitchenBooking = async (user, input, meta = {}) => {
   await expireHolds();
 
   const now = new Date();
+  if (!meta.staff) {
+    const holds = await Booking.countDocuments({ user: user._id, status: { $in: ['pending', 'approved'] }, payment_status: 'unpaid' });
+    if (holds >= env.MAX_UNPAID_HOLDS) {
+      throw conflict(`You have ${holds} unpaid bookings on hold. Pay for or cancel some of them before booking more.`);
+    }
+  }
+  const email = user ? user.email : input.email;
   try {
     return await withTxn(async (session) => {
       const booking = new Booking({
         reference_code: bookingRef(),
-        user: user._id,
-        full_name: input.full_name || user.full_name,
-        business_name: input.business_name ?? user.business_name ?? '',
-        abn: input.abn ?? user.abn ?? '',
-        // The booking is always tied to the authenticated account's email.
-        email: user.email,
-        phone: input.phone || user.phone,
+        user: user?._id,
+        full_name: input.full_name || user?.full_name,
+        business_name: input.business_name ?? user?.business_name ?? '',
+        abn: input.abn ?? user?.abn ?? '',
+        // With an account, always the account's email, never one typed into the form.
+        email,
+        phone: input.phone || user?.phone,
         booking_date: input.booking_date,
         start_time: input.start_time,
         end_date: interval.end_date,
@@ -207,38 +222,28 @@ const createKitchenBooking = async (user, input, meta = {}) => {
         hold_expires_at: holdUntil(interval.start_at, now),
         terms_version: env.TERMS_VERSION,
         terms_accepted_at: now,
+        terms_accepted_via: meta.staff ? 'staff' : 'online',
+        created_by: meta.staff?._id,
+        admin_notes: (meta.staff && input.admin_notes) || '',
         series_id: meta.seriesId,
       });
+      const invoice = meta.approve ? await invoiceService.issueForBooking(booking, { session, issuedBy: meta.staff }) : null;
+      if (invoice) booking.status = 'approved';
       await booking.save({ session });
-      await BookingSlot.insertMany(
-        enumerateSlots(interval.start_at, interval.end_at).map((slot_start) => ({ slot_start, kind: 'booking', booking: booking._id })),
-        { session, ordered: true }
-      );
-      await outbox.enqueue(
-        'upsert_booking',
-        {
-          row: bookingRow(booking),
-          email: email(booking.email, 'booking_received', {
-            reference_code: booking.reference_code,
-            full_name: booking.full_name,
-            booking_date: booking.booking_date,
-            start_time: booking.start_time,
-            end_date: booking.end_date,
-            end_time: booking.end_time,
-            duration_hours: booking.duration_hours,
-            total: toDollars(booking.total_cents),
-            bond: toDollars(booking.security_deposit_cents),
-            hold_expires_at: booking.hold_expires_at?.toISOString(),
-            ip: meta.ip,
-          }),
-        },
-        session
-      );
+      await claimSlots(booking, session);
+      await notify.booking(booking, invoice ? 'booking_approved' : 'booking_received', { session, extra: notify.invoiceData(invoice) });
+      if (!meta.staff) {
+        await notify.staff(
+          'staff_new_booking',
+          { ...notify.bookingData(booking), customer: booking.business_name || booking.full_name, link: `${env.APP_URL}/#admin/bookings?ref=${booking.reference_code}` },
+          session
+        );
+      }
       return booking;
     });
   } catch (err) {
     if (isSlotConflict(err)) {
-      throw conflict('Sorry — that time overlaps an existing booking or maintenance block. Please choose another time.');
+      throw conflict(SLOT_TAKEN);
     }
     throw err;
   }
@@ -258,7 +263,7 @@ const checkSlot = async ({ booking_date, start_time, duration_hours }) => {
   const conflicts = await findConflicts(interval.start_at, interval.end_at);
   return {
     available: conflicts.length === 0,
-    reason: conflicts.length ? 'Overlaps an existing booking or maintenance block.' : undefined,
+    reason: conflicts.length ? 'That time overlaps another booking or a closed time.' : undefined,
     end_date: interval.end_date,
     end_time: interval.end_time,
     conflicts: conflicts.map((c) => ({
@@ -287,14 +292,11 @@ const intervalsForDay = async (date) => {
   const dayEnd = endOfPerthDay(date);
   const slots = await BookingSlot.find({ slot_start: { $gte: dayStart, $lt: dayEnd } }).sort({ slot_start: 1 }).lean();
   const merged = mergeSlots(slots);
-  const blockIds = merged.filter((m) => m.kind === 'block').map((m) => m.owner);
-  const blocks = blockIds.length ? await BlockedSlot.find({ _id: { $in: blockIds } }).lean() : [];
-  const reasons = new Map(blocks.map((b) => [String(b._id), b.reason]));
   return merged.map((m) => ({
     start_time: minutesToHHMM(minutesIntoPerthDay(m.start, date)),
     end_time: minutesToHHMM(minutesIntoPerthDay(m.end, date)),
     status: m.kind === 'block' ? 'blocked' : 'booked',
-    reason: m.kind === 'block' ? reasons.get(m.owner) || 'Maintenance' : 'Reserved',
+    reason: m.kind === 'block' ? 'Closed' : 'Reserved', // the staff-written reason stays private
     minutes: Math.round((m.end - m.start) / 60000),
     owner: m.owner,
   }));
@@ -335,9 +337,6 @@ const monthAvailability = async (year, month) => {
     byDay.get(d).push(s);
   }
 
-  const blockIds = [...new Set(slots.filter((s) => s.kind === 'block').map((s) => String(s.blocked_slot)))];
-  const blocks = blockIds.length ? await BlockedSlot.find({ _id: { $in: blockIds } }).lean() : [];
-  const reasons = new Map(blocks.map((b) => [String(b._id), b.reason]));
   const minFree = (config.min_rental_hours || 2) * 60;
 
   for (let i = 0; i < daysInMonth; i++) {
@@ -360,7 +359,7 @@ const monthAvailability = async (year, month) => {
         start_time: minutesToHHMM(minutesIntoPerthDay(m.start, date)),
         end_time: minutesToHHMM(minutesIntoPerthDay(m.end, date)),
         status: m.kind === 'block' ? 'blocked' : 'booked',
-        reason: m.kind === 'block' ? reasons.get(m.owner) || 'Maintenance' : 'Reserved',
+        reason: m.kind === 'block' ? 'Closed' : 'Reserved', // the staff-written reason stays private
       })),
       equipment_in_use: [],
     };
@@ -405,88 +404,143 @@ const applyPayment = async (booking, { method, reference }, admin, session) => {
 
 const releaseAndVoid = async (booking, reason, session) => {
   await releaseSlots(booking._id, session);
-  if (booking.invoice) {
-    await Invoice.updateOne(
-      { _id: booking.invoice, status: 'pending' },
-      { status: 'void', void_reason: reason, voided_at: new Date() },
-      { session }
-    );
+  await voidPendingInvoice(booking, reason, session);
+};
+
+const REFUND_ELSEWHERE = 'Refunds are recorded by a super admin in Finance, which also issues the adjustment note.';
+
+/** Shared rules for a staff change to payment_status. `apply` records the payment. */
+const changePaymentStatus = async (doc, target, admin, apply) => {
+  if (!target || target === doc.payment_status) return;
+  if (target === 'paid') {
+    await apply();
+  } else if (target === 'refunded') {
+    if (doc.payment_status !== 'paid') throw conflict('Only a paid booking can be marked refunded.');
+    // Bookings imported from the old system can be paid without an invoice; nothing else may skip Finance.
+    if (doc.invoice || admin.role !== 'super_admin') throw conflict(REFUND_ELSEWHERE);
+    doc.payment_status = 'refunded';
+  } else {
+    throw conflict('A recorded payment cannot be reverted to unpaid. Refund it instead.');
   }
 };
+
+const STATUS_EMAIL = { approved: 'approved', confirmed: 'confirmed', rejected: 'rejected', cancelled: 'cancelled' };
 
 /** Admin status / payment changes with an explicit state machine. */
 const adminUpdateBooking = async (admin, idOrRef, changes) =>
   withTxn(async (session) => {
     const b = await findBookingByIdOrRef(idOrRef, session);
     if (!b) throw notFound('Booking not found.');
-    const before = { status: b.status, payment_status: b.payment_status };
+    const before = b.status;
 
     if (changes.admin_notes !== undefined) b.admin_notes = changes.admin_notes;
     if (changes.access_code) b.access_code = changes.access_code;
 
-    if (changes.payment_status && changes.payment_status !== b.payment_status) {
-      if (changes.payment_status === 'paid') {
-        await applyPayment(b, { method: changes.payment_method, reference: changes.payment_reference }, admin, session);
-      } else if (changes.payment_status === 'refunded') {
-        if (b.payment_status !== 'paid') throw conflict('Only a paid booking can be marked refunded.');
-        b.payment_status = 'refunded';
-      } else {
-        throw conflict('A recorded payment cannot be reverted to unpaid. Mark it refunded instead.');
-      }
-    }
+    await changePaymentStatus(b, changes.payment_status, admin, () =>
+      applyPayment(b, { method: changes.payment_method, reference: changes.payment_reference }, admin, session)
+    );
 
     const target = changes.status;
+    let invoice = null;
     if (target && target !== b.status) {
       const allowed = STATUS_TRANSITIONS[b.status] || [];
       if (!allowed.includes(target)) throw conflict(`Cannot change a ${b.status} booking to ${target}.`);
       if (target === 'confirmed' && b.payment_status !== 'paid') {
         throw conflict('Record the payment before confirming this booking.');
       }
+      if (target === 'completed' && b.start_at > new Date()) throw conflict('This booking has not started yet.');
       if (target === 'approved') {
-        await invoiceService.issueForBooking(b, { session, issuedBy: admin });
+        invoice = await invoiceService.issueForBooking(b, { session, issuedBy: admin });
         b.hold_expires_at = holdUntil(b.start_at);
       }
       if (target === 'rejected' || target === 'cancelled') {
         await releaseAndVoid(b, `Booking ${target}`, session);
         b.hold_expires_at = undefined;
+        b.status_reason = changes.reason || '';
       }
       if (target === 'confirmed' && !b.access_code) b.access_code = accessCode();
       b.status = target;
     }
 
     await b.save({ session });
-
-    const template =
-      before.status !== b.status
-        ? { approved: 'booking_approved', confirmed: 'booking_confirmed', rejected: 'booking_rejected', cancelled: 'booking_cancelled' }[b.status]
-        : null;
-    let invoiceData;
-    if (template === 'booking_approved' && b.invoice) {
-      const inv = await Invoice.findById(b.invoice).session(session);
-      invoiceData = { invoice_number: inv.invoice_number, due_date: inv.due_date, amount_payable: toDollars(inv.amount_payable_cents) };
-    }
-    await outbox.enqueue(
-      'upsert_booking',
-      {
-        row: bookingRow(b),
-        email: template
-          ? email(b.email, template, {
-              reference_code: b.reference_code,
-              full_name: b.full_name,
-              booking_date: b.booking_date,
-              start_time: b.start_time,
-              end_date: b.end_date,
-              end_time: b.end_time,
-              total: toDollars(b.total_cents),
-              bond: toDollars(b.security_deposit_cents),
-              ...invoiceData,
-            })
-          : undefined,
-      },
-      session
-    );
+    const template = before !== b.status && STATUS_EMAIL[b.status] ? `booking_${STATUS_EMAIL[b.status]}` : null;
+    await notify.booking(b, template, { session, extra: { ...notify.invoiceData(invoice), reason: b.status_reason } });
     return b;
   });
+
+const DETAIL_FIELDS = ['full_name', 'business_name', 'abn', 'phone', 'intended_use', 'team_size', 'equipment_requirements', 'additional_notes', 'admin_notes'];
+const BUYER_FIELDS = ['full_name', 'business_name', 'abn', 'phone'];
+
+/**
+ * Move a booking and/or edit its details. The old slots are released and the
+ * new ones claimed in one transaction, so a clash leaves the booking exactly
+ * where it was. The price only changes when the length changes.
+ */
+const modifyBooking = async (admin, idOrRef, changes) => {
+  const config = await KitchenConfig.get();
+  await expireHolds();
+  try {
+    return await withTxn(async (session) => {
+      const b = await findBookingByIdOrRef(idOrRef, session);
+      if (!b) throw notFound('Booking not found.');
+      if (!ACTIVE_BOOKING_STATUSES.includes(b.status)) throw conflict(`A ${b.status} booking cannot be changed.`);
+
+      const next = {
+        booking_date: changes.booking_date ?? b.booking_date,
+        start_time: changes.start_time ?? b.start_time,
+        duration_hours: changes.duration_hours ?? b.duration_hours,
+      };
+      const moved = ['booking_date', 'start_time', 'duration_hours'].some((k) => next[k] !== b[k]);
+      const buyerChanged = BUYER_FIELDS.some((k) => changes[k] !== undefined && changes[k] !== b[k]);
+      for (const k of DETAIL_FIELDS) if (changes[k] !== undefined) b[k] = changes[k];
+
+      const from = { booking_date: b.booking_date, start_time: b.start_time };
+      if (moved) {
+        if (b.start_at <= new Date()) throw conflict('This booking has already started, so its time cannot be changed.');
+        const interval = buildInterval(next.booking_date, next.start_time, next.duration_hours);
+        assertBookableWindow(config, next.booking_date, next.start_time, interval);
+        if (next.duration_hours !== b.duration_hours) {
+          const quote = quoteKitchen(config, next.duration_hours);
+          if (b.payment_status === 'paid' && quote.total_cents !== b.total_cents) {
+            throw conflict('This booking is paid and the new length changes its price. Refund and cancel it, then make a new booking.');
+          }
+          b.set({
+            package_label: quote.label,
+            base_price_cents: quote.base_cents,
+            cleaning_fee_cents: quote.cleaning_cents,
+            gst_cents: quote.gst_cents,
+            total_cents: quote.total_cents,
+          });
+        }
+        b.set({ ...next, ...interval, rescheduled_at: new Date() });
+        if (b.payment_status === 'unpaid') b.hold_expires_at = holdUntil(b.start_at);
+        await releaseSlots(b._id, session);
+        await claimSlots(b, session);
+      }
+
+      let invoice = null;
+      if (b.invoice && (moved || buyerChanged)) {
+        const current = await Invoice.findById(b.invoice).session(session);
+        if (current?.status === 'pending') {
+          // An issued invoice is never edited: void it and issue a corrected one.
+          await voidPendingInvoice(b, 'Replaced: booking details changed', session);
+          b.invoice = undefined;
+          invoice = await invoiceService.issueForBooking(b, { session, issuedBy: admin });
+        } else if (current && moved) {
+          const line = `Moved from ${from.booking_date} ${from.start_time} to ${b.booking_date} ${b.start_time} AWST.`;
+          current.notes = `${current.notes ? `${current.notes}\n` : ''}${line}`.slice(-2000);
+          await current.save({ session });
+        }
+      }
+      await b.save({ session });
+      await notify.booking(b, moved ? 'booking_rescheduled' : null, { session, extra: notify.invoiceData(invoice) });
+      return b;
+    });
+  } catch (err) {
+    if (isSlotConflict(err)) throw conflict(SLOT_TAKEN);
+    throw err;
+  }
+};
 
 const cancelByCustomer = async (user, ref) =>
   withTxn(async (session) => {
@@ -496,12 +550,51 @@ const cancelByCustomer = async (user, ref) =>
       throw conflict('This booking can no longer be cancelled online. Please contact Daily Drop.');
     }
     b.status = 'cancelled';
+    b.status_reason = 'Cancelled by customer';
     b.hold_expires_at = undefined;
     await releaseAndVoid(b, 'Cancelled by customer', session);
     await b.save({ session });
-    await outbox.enqueue('upsert_booking', { row: bookingRow(b) }, session);
+    await notify.booking(b, 'booking_cancelled', { session });
     return b;
   });
+
+/** The customer says the transfer has been sent. This never marks anything paid. */
+const notePaymentSent = async (Model, user, ref, reference) => {
+  const doc = await Model.findOne({ reference_code: ref, user: user._id });
+  if (!doc) throw notFound('Booking not found.');
+  if (!['pending', 'approved'].includes(doc.status) || doc.payment_status !== 'unpaid') {
+    throw conflict('This booking is not waiting for a payment.');
+  }
+  const first = !doc.payment_notified_at;
+  doc.payment_notified_at = new Date();
+  doc.payment_notified_reference = reference || '';
+  await doc.save();
+  if (first) {
+    await notify.staff('staff_payment_notice', {
+      reference_code: doc.reference_code,
+      customer: doc.business_name || doc.full_name,
+      total: toDollars(doc.total_cents),
+      bond: toDollars(doc.security_deposit_cents),
+    });
+  }
+  return doc;
+};
+
+/** Mark confirmed bookings completed once they have been over for AUTO_COMPLETE_HOURS. */
+const autoComplete = async (now = new Date()) => {
+  if (!env.AUTO_COMPLETE_HOURS) return 0;
+  const cutoff = new Date(now.getTime() - env.AUTO_COMPLETE_HOURS * 3600000);
+  const due = await Booking.find({ status: 'confirmed', payment_status: { $ne: 'unpaid' }, end_at: { $lte: cutoff } }).limit(200);
+  let n = 0;
+  for (const b of due) {
+    const claimed = await Booking.updateOne({ _id: b._id, status: 'confirmed' }, { status: 'completed' });
+    if (!claimed.modifiedCount) continue;
+    b.status = 'completed';
+    await notify.booking(b, null);
+    n += 1;
+  }
+  return n;
+};
 
 /** Admin maintenance block: claims the same slots, so it can never overlap a booking. */
 const createBlock = async (admin, { block_date, start_time, end_time, reason }) => {
@@ -538,7 +631,10 @@ const createBlock = async (admin, { block_date, start_time, end_time, reason }) 
     if (isSlotConflict(err)) {
       const clashes = await BookingSlot.find({ slot_start: { $gte: s, $lt: e }, kind: 'booking' }).distinct('booking');
       const refs = await Booking.find({ _id: { $in: clashes } }).distinct('reference_code');
-      throw conflict('That window overlaps existing bookings or blocks. Move or cancel them first.', { bookings: refs });
+      throw conflict(
+        refs.length ? `This time overlaps ${refs.join(', ')}. Move or cancel ${refs.length === 1 ? 'it' : 'them'} first.` : 'This time overlaps another closed time.',
+        { bookings: refs }
+      );
     }
     throw err;
   }
@@ -566,6 +662,10 @@ module.exports = {
   dayAvailability,
   monthAvailability,
   adminUpdateBooking,
+  modifyBooking,
+  changePaymentStatus,
+  notePaymentSent,
+  autoComplete,
   applyPayment,
   releaseAndVoid,
   cancelByCustomer,

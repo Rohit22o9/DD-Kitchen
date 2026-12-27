@@ -14,7 +14,6 @@ import type {
   BlockedSlot,
   Enquiry,
   EnquiryInput,
-  DashboardStats,
   User,
   UserAuthResponse,
   StorageBooking,
@@ -22,10 +21,26 @@ import type {
   StorageDurationType,
   StorageAvailability,
   Invoice,
-  InvoiceStatus,
   SlotCheckResult,
   AdjustmentNote,
   BankReconcileResult,
+  Page,
+  StaffDashboard,
+  CalendarData,
+  BookingQuery,
+  StaffBookingInput,
+  BookingChanges,
+  StatusChange,
+  StorageBay,
+  Report,
+  InvoiceSummary,
+  CustomInvoiceInput,
+  StaffDirectory,
+  StaffRole,
+  PasswordInvite,
+  AuditEntry,
+  SystemStatus,
+  DocumentKind,
 } from '../types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
@@ -35,81 +50,58 @@ const PERTH_OFFSET_MS = 8 * 60 * 60 * 1000; // WA has no daylight saving
 
 // ---------------------------------------------------------------------------
 // Session storage (tokens only — never passwords or business data)
+//
+// Customers stay signed in on their device. Staff sessions live in
+// sessionStorage, so they end with the browser tab and are never left behind
+// on a shared kitchen computer.
 // ---------------------------------------------------------------------------
-const KEYS = {
-  user: 'dd_user_token',
-  currentUser: 'dd_current_user',
-  admin: 'dd_admin_token',
-  superadmin: 'dd_superadmin_token',
-  superadminUser: 'dd_superadmin_user',
-} as const;
+const KEYS = { user: 'dd_user_token', currentUser: 'dd_current_user', staff: 'dd_staff_token' } as const;
 
-type Scope = 'user' | 'admin' | 'superadmin';
+export type Scope = 'user' | 'staff';
 
-const store = {
+const safe = (area: () => Storage) => ({
   get(key: string): string | null {
     try {
-      return localStorage.getItem(key);
+      return area().getItem(key);
     } catch {
       return null;
     }
   },
   set(key: string, value: string) {
     try {
-      localStorage.setItem(key, value);
+      area().setItem(key, value);
     } catch {
-      /* private mode / quota: session simply won't persist */
+      /* private mode or quota: the session just won't persist */
     }
   },
   remove(key: string) {
     try {
-      localStorage.removeItem(key);
+      area().removeItem(key);
     } catch {
       /* ignore */
     }
   },
-};
+});
+const store = safe(() => localStorage);
+const staffStore = safe(() => sessionStorage);
 
-// One-time cleanup of data the old client kept in the browser (plain-text passwords, cached bookings).
-(() => {
-  for (const k of [
-    'dd_local_users',
-    'dd_local_bookings',
-    'dd_local_storage_bookings',
-    'dd_local_enquiries',
-    'dd_local_blocked_slots',
-    'dd_local_config',
-    'dd_local_invoices',
-    'dd_sheet_webhook_url',
-    'dd_gemini_api_key',
-  ]) {
-    store.remove(k);
-  }
-  const t = store.get(KEYS.admin);
-  if (t === 'demo_admin_token' || t?.startsWith('dd_')) store.remove(KEYS.admin);
-  const s = store.get(KEYS.superadmin);
-  if (s?.startsWith('dd_')) store.remove(KEYS.superadmin);
-  const u = store.get(KEYS.user);
-  if (u?.startsWith('dd_')) {
-    store.remove(KEYS.user);
-    store.remove(KEYS.currentUser);
-  }
-})();
+// Remove what older versions kept in the browser (plain-text passwords, cached bookings, staff tokens).
+for (const k of [
+  'dd_local_users', 'dd_local_bookings', 'dd_local_storage_bookings', 'dd_local_enquiries', 'dd_local_blocked_slots', 'dd_local_config',
+  'dd_local_invoices', 'dd_sheet_webhook_url', 'dd_gemini_api_key', 'dd_admin_token', 'dd_superadmin_token', 'dd_superadmin_user',
+]) {
+  store.remove(k);
+}
 
-const tokenFor = (scope: Scope): string | null =>
-  scope === 'user' ? store.get(KEYS.user) : scope === 'admin' ? store.get(KEYS.admin) || store.get(KEYS.superadmin) : store.get(KEYS.superadmin);
+const tokenFor = (scope: Scope): string | null => (scope === 'user' ? store.get(KEYS.user) : staffStore.get(KEYS.staff));
 
 const clearScope = (scope: Scope) => {
   if (scope === 'user') {
     store.remove(KEYS.user);
     store.remove(KEYS.currentUser);
-  } else if (scope === 'admin') {
-    store.remove(KEYS.admin);
   } else {
-    store.remove(KEYS.superadmin);
-    store.remove(KEYS.superadminUser);
+    staffStore.remove(KEYS.staff);
   }
-  window.dispatchEvent(new CustomEvent('dd:auth-expired', { detail: { scope } }));
 };
 
 // ---------------------------------------------------------------------------
@@ -129,13 +121,12 @@ interface RequestOptions {
   method?: string;
   body?: unknown;
   scope?: Scope;
-  token?: string | null;
   form?: FormData;
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
-  const token = opts.token ?? (opts.scope ? tokenFor(opts.scope) : null);
+  const token = opts.scope ? tokenFor(opts.scope) : null;
   if (token) headers.Authorization = `Bearer ${token}`;
   let body: BodyInit | undefined;
   if (opts.form) {
@@ -163,7 +154,11 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   }
 
   if (!res.ok) {
-    if (res.status === 401 && opts.scope) clearScope(opts.scope);
+    // Only drop the session this request used: a slow reply must not sign out someone who has just signed in again.
+    if (res.status === 401 && opts.scope && token && token === tokenFor(opts.scope)) {
+      clearScope(opts.scope);
+      window.dispatchEvent(new CustomEvent('dd:auth-expired', { detail: { scope: opts.scope } }));
+    }
     const message =
       (data && (data.error || data.message)) ||
       (res.status >= 500 ? 'The server had a problem. Please try again shortly.' : `Request failed (${res.status}).`);
@@ -250,6 +245,15 @@ export const calculateEndTime = (startTime: string, durationHours = 4): string =
 export const formatMoney = (n?: number): string =>
   `$${Number(n || 0).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+/** Whole dollars without the ".00" (for price lists). */
+export const formatPrice = (n?: number): string => (Number(n || 0) % 1 === 0 ? `$${Number(n || 0).toLocaleString('en-AU')}` : formatMoney(n));
+
+/** A moment in time, shown in Perth whatever the viewer's timezone. */
+export const formatDateTime = (iso?: string): string =>
+  iso
+    ? new Date(iso).toLocaleString('en-AU', { timeZone: PERTH_TIMEZONE, day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+    : '—';
+
 // ---------------------------------------------------------------------------
 // API
 // ---------------------------------------------------------------------------
@@ -257,12 +261,38 @@ const saveUserSession = (auth: UserAuthResponse) => {
   store.set(KEYS.user, auth.access_token);
   store.set(KEYS.currentUser, JSON.stringify(auth.user));
 };
+const saveSession = (scope: Scope, auth: UserAuthResponse) => (scope === 'user' ? saveUserSession(auth) : staffStore.set(KEYS.staff, auth.access_token));
 
-const qs = (params: Record<string, string | number | undefined>) =>
+type Params = Record<string, string | number | undefined>;
+const qs = (params: Params) =>
   Object.entries(params)
     .filter(([, v]) => v !== undefined && v !== '')
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
     .join('&');
+const enc = encodeURIComponent;
+const staff = <T>(path: string, method?: string, body?: unknown) => request<T>(path, { scope: 'staff', method, body });
+
+const download = async (path: string, scope: Scope, open: boolean, fileName?: string) => {
+  const token = tokenFor(scope);
+  const res = await fetch(`${API_BASE}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new ApiError(res.status, data?.error || 'That file is not available.');
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = url;
+  if (open) {
+    a.target = '_blank';
+    a.rel = 'noopener';
+  } else {
+    a.download = fileName || 'download';
+  }
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+};
 
 export const api = {
   // ---------- Public ----------
@@ -288,8 +318,6 @@ export const api = {
     business_name?: string;
     abn?: string;
     phone?: string;
-    food_safety_cert_file?: File | null;
-    liability_insurance_file?: File | null;
     terms_accepted: boolean;
   }): Promise<UserAuthResponse> {
     const auth = await request<UserAuthResponse>('/auth/signup', {
@@ -300,20 +328,12 @@ export const api = {
         full_name: data.full_name.trim(),
         business_name: data.business_name?.trim() || undefined,
         abn: data.abn?.trim() || undefined,
-        phone: data.phone?.trim() && data.phone.trim() !== '+61' ? data.phone.trim() : undefined,
+        phone: data.phone?.trim() || undefined,
         terms_accepted: data.terms_accepted,
       },
     });
     saveUserSession(auth);
-    // Upload compliance documents to the server (they used to stay in localStorage).
-    let user = auth.user;
-    for (const [kind, file] of [
-      ['food_safety_cert', data.food_safety_cert_file],
-      ['liability_insurance', data.liability_insurance_file],
-    ] as const) {
-      if (file) user = await api.uploadDocument(kind, file);
-    }
-    return { ...auth, user };
+    return auth;
   },
 
   async userLogin(email: string, password: string, otp?: string): Promise<UserAuthResponse> {
@@ -359,13 +379,13 @@ export const api = {
 
   resendVerification: () => request<{ message: string }>('/auth/resend-verification', { method: 'POST', scope: 'user' }),
 
-  async changePassword(currentPassword: string, newPassword: string): Promise<User> {
+  async changePassword(currentPassword: string, newPassword: string, scope: Scope = 'user'): Promise<User> {
     const res = await request<UserAuthResponse>('/auth/password', {
       method: 'POST',
-      scope: 'user',
+      scope,
       body: { current_password: currentPassword, new_password: newPassword },
     });
-    saveUserSession(res);
+    saveSession(scope, res);
     return res.user;
   },
 
@@ -374,15 +394,31 @@ export const api = {
 
   async twoFactorEnable(scope: Scope, code: string): Promise<UserAuthResponse> {
     const res = await request<UserAuthResponse>('/auth/2fa/enable', { method: 'POST', scope, body: { code } });
-    if (scope === 'user') saveUserSession(res);
-    else store.set(scope === 'admin' ? KEYS.admin : KEYS.superadmin, res.access_token);
+    saveSession(scope, res);
     return res;
   },
 
-  userLogout() {
-    store.remove(KEYS.user);
-    store.remove(KEYS.currentUser);
+  async twoFactorDisable(scope: Scope, password: string, code: string): Promise<UserAuthResponse> {
+    const res = await request<UserAuthResponse>('/auth/2fa/disable', { method: 'POST', scope, body: { password, code } });
+    saveSession(scope, res);
+    return res;
   },
+
+  /** End the session on the server too. The browser copy goes even if the server can't be reached. */
+  async logout(scope: Scope) {
+    const pending = tokenFor(scope) ? request('/auth/logout', { method: 'POST', scope }).catch(() => undefined) : undefined;
+    clearScope(scope);
+    await pending;
+  },
+
+  async logoutEverywhere(scope: Scope) {
+    await request('/auth/logout-all', { method: 'POST', scope });
+    clearScope(scope);
+  },
+
+  exportMyData: () => download('/auth/export', 'user', false, `daily-drop-my-data-${perthToday()}.json`),
+
+  openMyDocument: (kind: DocumentKind) => download(`/auth/documents/${kind}`, 'user', true),
 
   /** Re-validate the stored session with the server. */
   async refreshCurrentUser(): Promise<User | null> {
@@ -391,8 +427,9 @@ export const api = {
       const user = await request<User>('/auth/me', { scope: 'user' });
       store.set(KEYS.currentUser, JSON.stringify(user));
       return user;
-    } catch {
-      return null;
+    } catch (err) {
+      // Offline or a server restart is not a sign-out: keep the stored session.
+      return err instanceof ApiError && err.status === 401 ? null : api.getCurrentUser();
     }
   },
 
@@ -402,7 +439,7 @@ export const api = {
     return res.user;
   },
 
-  async uploadDocument(kind: 'food_safety_cert' | 'liability_insurance', file: File): Promise<User> {
+  async uploadDocument(kind: DocumentKind, file: File): Promise<User> {
     const form = new FormData();
     form.append('file', file);
     const res = await request<{ user: User }>(`/auth/documents/${kind}`, { method: 'POST', scope: 'user', form });
@@ -436,10 +473,20 @@ export const api = {
   cancelBooking: (referenceCode: string) =>
     request<Booking>(`/bookings/${encodeURIComponent(referenceCode)}/cancel`, { method: 'POST', scope: 'user' }),
 
-  /** The signed-in customer's own bookings (the email argument is ignored; kept for compatibility). */
-  getUserBookings: (_email?: string) => request<Booking[]>('/auth/bookings', { scope: 'user' }),
+  /** Tell the kitchen a transfer has been made. Staff still confirm it against the bank. */
+  notePaymentSent: (kind: 'kitchen' | 'storage', referenceCode: string, reference?: string) =>
+    request<Booking | StorageBooking>(`/${kind === 'kitchen' ? 'bookings' : 'storage-bookings'}/${enc(referenceCode)}/payment-notice`, {
+      method: 'POST',
+      scope: 'user',
+      body: { reference: reference || undefined },
+    }),
 
-  getUserStorageBookings: (_email?: string) => request<StorageBooking[]>('/auth/storage-bookings', { scope: 'user' }),
+  cancelStorageBooking: (referenceCode: string) =>
+    request<StorageBooking>(`/storage-bookings/${enc(referenceCode)}/cancel`, { method: 'POST', scope: 'user' }),
+
+  getUserBookings: () => request<Booking[]>('/auth/bookings', { scope: 'user' }),
+
+  getUserStorageBookings: () => request<StorageBooking[]>('/auth/storage-bookings', { scope: 'user' }),
 
   getUserInvoices: () => request<Invoice[]>('/auth/invoices', { scope: 'user' }),
 
@@ -459,213 +506,79 @@ export const api = {
     special_requirements?: string;
   }) => request<StorageBooking>('/storage-bookings', { method: 'POST', scope: 'user', body: { ...data, terms_accepted: true } }),
 
-  // ---------- Staff admin ----------
-  async adminLogin(
-    username: string,
-    password: string,
-    otp?: string
-  ): Promise<{ access_token: string; username: string; two_factor_setup_required?: boolean }> {
-    const res = await request<{ access_token: string; username: string; two_factor_setup_required?: boolean }>('/admin/login', {
+  // ---------- Staff session ----------
+  async staffLogin(username: string, password: string, otp?: string): Promise<UserAuthResponse> {
+    const res = await request<UserAuthResponse>('/admin/login', {
       method: 'POST',
       body: { username: username.trim().toLowerCase(), password, otp: otp || undefined },
     });
-    store.set(KEYS.admin, res.access_token);
+    saveSession('staff', res);
     return res;
   },
+  hasStaffSession: () => Boolean(staffStore.get(KEYS.staff)),
+  staffMe: () => staff<User>('/auth/me'),
 
-  adminLogout() {
-    store.remove(KEYS.admin);
-  },
+  // ---------- Staff: day to day ----------
+  staffDashboard: () => staff<StaffDashboard>('/admin/dashboard'),
+  staffCalendar: (from: string, to: string) => staff<CalendarData>(`/admin/calendar?${qs({ from, to })}`),
 
-  getAdminToken: () => store.get(KEYS.admin),
+  staffBookings: (q: BookingQuery) => staff<Page<Booking>>(`/admin/bookings?${qs({ page: 1, limit: 25, ...q })}`),
+  staffBooking: (ref: string) => staff<Booking>(`/bookings/${enc(ref)}`),
+  staffCreateBooking: (body: StaffBookingInput) => staff<Booking>('/admin/bookings', 'POST', body),
+  staffModifyBooking: (ref: string, body: BookingChanges) => staff<Booking>(`/admin/bookings/${enc(ref)}`, 'PATCH', body),
+  staffUpdateBooking: (ref: string, body: StatusChange) => staff<Booking>(`/admin/bookings/${enc(ref)}/status`, 'PATCH', body),
+  staffDeleteBooking: (ref: string) => staff<{ success: boolean }>(`/admin/bookings/${enc(ref)}`, 'DELETE'),
 
-  getDashboardStats: (token?: string) => request<DashboardStats>('/admin/dashboard-stats', { scope: 'admin', token }),
+  staffStorageBays: () => staff<StorageBay[]>('/admin/storage-bays'),
+  staffStorage: (q: Params) => staff<Page<StorageBooking>>(`/admin/storage-bookings?${qs({ page: 1, ...q })}`),
+  staffUpdateStorage: (ref: string, body: StatusChange) => staff<StorageBooking>(`/admin/storage-bookings/${enc(ref)}/status`, 'PATCH', body),
 
-  getAdminBookings: (token?: string, status?: string, search?: string) =>
-    request<Booking[]>(`/admin/bookings?${qs({ status: status && status !== 'all' ? status : undefined, search })}`, { scope: 'admin', token }),
+  staffCustomers: (q: Params) => staff<Page<User>>(`/admin/users?${qs({ page: 1, ...q })}`),
+  staffCustomer: (id: string) => staff<{ user: User; bookings: Booking[]; storage: StorageBooking[] }>(`/admin/users/${enc(id)}`),
+  staffSetCustomerDisabled: (id: string, disabled: boolean, reason?: string) => staff<User>(`/admin/users/${enc(id)}`, 'PATCH', { disabled, reason }),
+  staffOpenDocument: (userId: string, kind: DocumentKind) => download(`/admin/users/${enc(userId)}/documents/${kind}`, 'staff', true),
 
-  updateBookingStatus: (
-    token: string | undefined,
-    id: number | string,
-    data: {
-      status?: string;
-      payment_status?: string;
-      admin_notes?: string;
-      reference_code?: string;
-      access_code?: string;
-      payment_method?: string;
-      payment_reference?: string;
-    }
-  ) => {
-    const { reference_code, ...changes } = data;
-    const target = reference_code || String(id);
-    return request<Booking>(`/admin/bookings/${encodeURIComponent(target)}/status`, { method: 'PATCH', scope: 'admin', token, body: changes });
-  },
+  staffEnquiries: (q: Params) => staff<Page<Enquiry>>(`/admin/enquiries?${qs({ page: 1, ...q })}`),
+  staffUpdateEnquiry: (id: string, body: { status?: string; staff_notes?: string }) =>
+    staff<{ enquiry: Enquiry }>(`/admin/enquiries/${enc(id)}/status`, 'PATCH', body).then((r) => r.enquiry),
 
-  deleteBooking: (token: string | undefined, id: number | string, referenceCode?: string) =>
-    request<void>(`/admin/bookings/${encodeURIComponent(referenceCode || String(id))}`, { method: 'DELETE', scope: 'admin', token }),
+  staffBlocks: () => staff<BlockedSlot[]>('/admin/blocked-slots'),
+  staffCreateBlock: (body: { block_date: string; start_time: string; end_time: string; reason?: string }) => staff<BlockedSlot>('/admin/blocked-slots', 'POST', body),
+  staffDeleteBlock: (id: string) => staff<{ success: boolean }>(`/admin/blocked-slots/${enc(id)}`, 'DELETE'),
 
-  getBlockedSlots: (token?: string) => request<BlockedSlot[]>('/admin/blocked-slots', { scope: 'admin', token }),
+  staffUpdateConfig: (body: Partial<KitchenConfig>) => staff<KitchenConfig>('/admin/config', 'PUT', body),
 
-  createBlockedSlot: (token: string | undefined, data: { block_date: string; start_time: string; end_time: string; reason?: string }) =>
-    request<BlockedSlot>('/admin/blocked-slots', { method: 'POST', scope: 'admin', token, body: data }),
+  staffReport: (from: string, to: string) => staff<Report>(`/admin/reports?${qs({ from, to })}`),
+  staffExportBookings: (from: string, to: string) =>
+    download(`/admin/reports/bookings.csv?${qs({ from, to })}`, 'staff', false, `bookings-${from}-to-${to}.csv`),
 
-  deleteBlockedSlot: (token: string | undefined, id: number | string) =>
-    request<void>(`/admin/blocked-slots/${encodeURIComponent(String(id))}`, { method: 'DELETE', scope: 'admin', token }),
-
-  updateAdminConfig: (token: string | undefined, data: Partial<KitchenConfig>) => {
-    const allowed: (keyof KitchenConfig)[] = [
-      'hourly_rental_rate',
-      'min_rental_hours',
-      'packages',
-      'operating_hours_start',
-      'operating_hours_end',
-      'cleaning_fee',
-      'security_deposit',
-      'kitchen_name',
-      'kitchen_address',
-      'kitchen_phone',
-      'kitchen_email',
-      'kitchen_whatsapp',
-    ];
-    const body = Object.fromEntries(Object.entries(data).filter(([k, v]) => allowed.includes(k as keyof KitchenConfig) && v !== undefined));
-    return request<KitchenConfig>('/admin/config', { method: 'PUT', scope: 'admin', token, body });
-  },
-
-  getAdminEnquiries: (token?: string) => request<Enquiry[]>('/admin/enquiries', { scope: 'admin', token }),
-
-  updateEnquiryStatus: (token: string | undefined, id: number | string, status: string) =>
-    request<void>(`/admin/enquiries/${encodeURIComponent(String(id))}/status`, { method: 'PATCH', scope: 'admin', token, body: { status } }),
-
-  getStorageBookings: () => request<StorageBooking[]>('/admin/storage-bookings', { scope: 'admin' }),
-
-  updateStorageBookingStatus: (
-    idOrRef: string | number,
-    statusOrChanges: string | { status?: string; payment_status?: string; payment_reference?: string; admin_notes?: string }
-  ) =>
-    request<StorageBooking>(`/admin/storage-bookings/${encodeURIComponent(String(idOrRef))}/status`, {
-      method: 'PATCH',
-      scope: 'admin',
-      body: typeof statusOrChanges === 'string' ? { status: statusOrChanges } : statusOrChanges,
-    }),
-
-  getAdminUsers: (search?: string) => request<User[]>(`/admin/users?${qs({ search })}`, { scope: 'admin' }),
-
-  userDocumentUrl: (userId: string, kind: 'food_safety_cert' | 'liability_insurance') =>
-    `${API_BASE}/admin/users/${encodeURIComponent(userId)}/documents/${kind}`,
-
-  /** Download a protected file with the admin token and open it. */
-  async openAdminDocument(userId: string, kind: 'food_safety_cert' | 'liability_insurance') {
-    const token = tokenFor('admin');
-    const res = await fetch(api.userDocumentUrl(userId, kind), { headers: token ? { Authorization: `Bearer ${token}` } : {} });
-    if (!res.ok) throw new ApiError(res.status, 'Document not available.');
-    const url = URL.createObjectURL(await res.blob());
-    window.open(url, '_blank', 'noopener');
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-  },
-
-  // ---------- Super admin (finance) ----------
-  async superAdminLogin(
-    username: string,
-    password: string,
-    otp?: string
-  ): Promise<{ access_token: string; username: string; role: string; two_factor_setup_required?: boolean }> {
-    const res = await request<{ access_token: string; username: string; role: string; two_factor_setup_required?: boolean }>(
-      '/superadmin/login',
-      {
-        method: 'POST',
-        body: { username: username.trim().toLowerCase(), password, otp: otp || undefined },
-      }
-    );
-    store.set(KEYS.superadmin, res.access_token);
-    store.set(KEYS.superadminUser, res.username);
-    return res;
-  },
-
-  getSuperAdminToken: () => store.get(KEYS.superadmin),
-
-  superAdminLogout() {
-    store.remove(KEYS.superadmin);
-    store.remove(KEYS.superadminUser);
-  },
-
-  getInvoices: () => request<Invoice[]>('/invoices', { scope: 'superadmin' }),
-
-  async updateInvoiceStatus(
-    invoiceId: string,
-    status: InvoiceStatus,
-    paymentMethod?: string,
-    notes?: string,
-    paymentReference?: string
-  ): Promise<Invoice> {
-    if (status !== 'paid' && status !== 'void') throw new ApiError(400, 'Invoices can only be marked paid or void.');
-    const res = await request<{ invoice: Invoice }>(`/invoices/${encodeURIComponent(invoiceId)}/status`, {
-      method: 'PATCH',
-      scope: 'superadmin',
-      body: { status, payment_method: paymentMethod, payment_reference: paymentReference, notes },
-    });
-    return res.invoice;
-  },
-
-  /**
-   * Manual tax invoice. Either pass line_items (unit prices ex GST) or a single
-   * amount ex GST with a description.
-   */
-  createCustomInvoice: (data: {
-    customer_name: string;
-    business_name?: string;
-    abn?: string;
-    email?: string;
-    phone?: string;
-    booking_reference?: string;
-    service_date_range?: string;
-    description?: string;
-    amount_ex_gst?: number;
-    security_deposit?: number;
-    notes?: string;
-    line_items?: { description: string; quantity: number; unit_price: number; taxable?: boolean }[];
-  }) => {
-    const line_items = data.line_items?.length
-      ? data.line_items
-      : [{ description: data.description || 'Commercial kitchen services', quantity: 1, unit_price: Number(data.amount_ex_gst || 0) }];
-    return request<Invoice>('/invoices', {
-      method: 'POST',
-      scope: 'superadmin',
-      body: {
-        customer_name: data.customer_name,
-        business_name: data.business_name,
-        abn: data.abn,
-        email: data.email || undefined,
-        phone: data.phone,
-        booking_reference: data.booking_reference,
-        service_date_range: data.service_date_range,
-        security_deposit: data.security_deposit,
-        notes: data.notes,
-        line_items,
-      },
-    });
-  },
-
-  refundInvoice: (
-    invoiceNumber: string,
-    data: { amount: number; reason: string; method?: string; reference?: string; cancel_booking?: boolean }
-  ) =>
-    request<{ adjustment_note: AdjustmentNote; invoice: Invoice }>(`/invoices/${encodeURIComponent(invoiceNumber)}/refund`, {
-      method: 'POST',
-      scope: 'superadmin',
-      body: data,
-    }),
-
-  settleBond: (invoiceNumber: string, data: { refund_amount: number; forfeit_amount: number; reason?: string; reference?: string }) =>
-    request<{ invoice: Invoice }>(`/invoices/${encodeURIComponent(invoiceNumber)}/bond`, { method: 'POST', scope: 'superadmin', body: data }),
-
-  reconcileBank: (csv: string, apply: boolean) =>
-    request<BankReconcileResult>('/invoices/reconcile', { method: 'POST', scope: 'superadmin', body: { csv, apply } }),
-
+  // ---------- Super admin: finance ----------
+  invoiceSummary: () => staff<InvoiceSummary>('/invoices/summary'),
+  invoices: (q: Params) => staff<Page<Invoice>>(`/invoices?${qs({ page: 1, ...q })}`),
+  invoice: (number: string) => staff<Invoice>(`/invoices/${enc(number)}`),
+  payInvoice: (number: string, body: { payment_method?: string; payment_reference?: string }) =>
+    staff<{ invoice: Invoice }>(`/invoices/${enc(number)}/status`, 'PATCH', { status: 'paid', ...body }).then((r) => r.invoice),
+  voidInvoice: (number: string, notes: string) =>
+    staff<{ invoice: Invoice }>(`/invoices/${enc(number)}/status`, 'PATCH', { status: 'void', notes }).then((r) => r.invoice),
+  remindInvoice: (number: string) => staff<{ invoice: Invoice }>(`/invoices/${enc(number)}/remind`, 'POST').then((r) => r.invoice),
+  createCustomInvoice: (body: CustomInvoiceInput) => staff<Invoice>('/invoices', 'POST', body),
+  refundInvoice: (number: string, body: { amount: number; reason: string; method?: string; reference?: string; cancel_booking?: boolean }) =>
+    staff<{ adjustment_note: AdjustmentNote; invoice: Invoice }>(`/invoices/${enc(number)}/refund`, 'POST', body),
+  settleBond: (number: string, body: { refund_amount: number; forfeit_amount: number; reason?: string; reference?: string }) =>
+    staff<{ invoice: Invoice }>(`/invoices/${enc(number)}/bond`, 'POST', body).then((r) => r.invoice),
+  reconcileBank: (csv: string, apply: boolean) => staff<BankReconcileResult>('/invoices/reconcile', 'POST', { csv, apply }),
   askFinanceAssistant: (query: string) =>
-    request<{ answer: string; isLiveGemini: boolean; modelUsed?: string; errorNote?: string }>('/invoices/ai-query', {
-      method: 'POST',
-      scope: 'superadmin',
-      body: { query },
-    }),
+    staff<{ answer: string; isLiveGemini: boolean; modelUsed?: string; errorNote?: string }>('/invoices/ai-query', 'POST', { query }),
+
+  // ---------- Super admin: administration ----------
+  staffAccounts: () => staff<StaffDirectory>('/superadmin/staff'),
+  createStaff: (body: { full_name: string; email: string; role: StaffRole; permissions?: string[] }) =>
+    staff<{ staff: User; invite: PasswordInvite }>('/superadmin/staff', 'POST', body),
+  updateStaff: (id: string, body: { full_name?: string; role?: StaffRole; permissions?: string[]; disabled?: boolean }) =>
+    staff<{ staff: User }>(`/superadmin/staff/${enc(id)}`, 'PATCH', body).then((r) => r.staff),
+  staffPasswordLink: (id: string) => staff<{ staff: User; invite: PasswordInvite }>(`/superadmin/staff/${enc(id)}/reset-password`, 'POST'),
+  staffReset2fa: (id: string) => staff<{ staff: User }>(`/superadmin/staff/${enc(id)}/reset-2fa`, 'POST').then((r) => r.staff),
+  auditLogs: (q: Params) => staff<Page<AuditEntry>>(`/superadmin/audit-logs?${qs({ page: 1, ...q })}`),
+  system: () => staff<SystemStatus>('/superadmin/system'),
+  retryOutbox: (id?: string) => staff<{ retried: number }>(`/superadmin/system/outbox/${id ? `${enc(id)}/` : ''}retry`, 'POST'),
 };

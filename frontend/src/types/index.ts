@@ -18,6 +18,9 @@ export interface KitchenConfig {
   booking_hold_hours?: number;
   storage_pricing?: { daily: number; weekly: number; monthly: number; long_term_daily: number; security_deposit: number };
   storage_bay_count?: number;
+  slot_minutes?: number;
+  email_enabled?: boolean;
+  email_verification_required?: boolean;
   terms_version?: string;
   seller?: { legal_name: string; trading_name: string; abn: string | null };
   payment_details?: PaymentDetails | null;
@@ -69,10 +72,18 @@ export interface Booking {
   security_deposit?: number;
   total_price: number;
   total_cost?: number;
-  status: 'pending' | 'approved' | 'confirmed' | 'rejected' | 'cancelled' | 'completed' | 'expired' | 'pending_approval';
-  payment_status: 'unpaid' | 'deposit_paid' | 'paid' | 'refunded';
+  status: 'pending' | 'approved' | 'confirmed' | 'rejected' | 'cancelled' | 'completed' | 'expired';
+  payment_status: 'unpaid' | 'paid' | 'refunded';
   admin_notes?: string;
   created_at: string;
+  payment_reference?: string;
+  payment_notified_at?: string;
+  payment_notified_reference?: string;
+  status_reason?: string;
+  refund_due?: boolean;
+  series_id?: string;
+  booked_by_staff?: boolean;
+  has_invoice?: boolean;
 }
 
 export interface SlotCheckResult {
@@ -151,6 +162,8 @@ export interface BlockedSlot {
 }
 
 export interface EnquiryInput {
+  /** Hidden field that only spam bots fill in. */
+  website?: string;
   name?: string;
   full_name?: string;
   phone?: string;
@@ -180,28 +193,11 @@ export interface Enquiry {
   message: string;
   preferred_contact?: string;
   rental_type?: string;
-  status: string;
+  status: 'new' | 'contacted' | 'quoted' | 'closed';
+  staff_notes?: string;
+  handled_by?: string;
+  handled_at?: string;
   created_at: string;
-}
-
-export interface DashboardStats {
-  gst_collected?: number;
-  bonds_held?: number;
-  outstanding_amount?: number;
-  total_bookings: number;
-  pending_requests?: number;
-  approved_count?: number;
-  confirmed_count?: number;
-  completed_count?: number;
-  cancelled_count?: number;
-  total_confirmed_revenue?: number;
-  pipeline_revenue?: number;
-  total_hours_booked?: number;
-  total_enquiries: number;
-  new_enquiries: number;
-  confirmed_bookings?: number;
-  pending_bookings?: number;
-  total_revenue_aud?: number;
 }
 
 export interface User {
@@ -209,6 +205,10 @@ export interface User {
   email_verified?: boolean;
   two_factor_enabled?: boolean;
   role?: 'hirer' | 'staff_admin' | 'super_admin';
+  permissions?: Permission[];
+  disabled?: boolean;
+  disabled_reason?: string;
+  last_login_at?: string;
   terms_version?: string;
   email: string;
   full_name: string;
@@ -216,9 +216,7 @@ export interface User {
   abn?: string;
   phone?: string;
   food_safety_cert_name?: string;
-  food_safety_cert_data?: string;
   liability_insurance_name?: string;
-  liability_insurance_data?: string;
   terms_accepted?: boolean;
   terms_accepted_at?: string;
   created_at?: string;
@@ -288,6 +286,14 @@ export interface StorageBooking {
   status: 'pending' | 'approved' | 'confirmed' | 'rejected' | 'cancelled' | 'completed' | 'expired';
   payment_status: 'unpaid' | 'paid' | 'refunded';
   special_requirements?: string;
+  payment_method?: string;
+  payment_reference?: string;
+  paid_at?: string;
+  payment_notified_at?: string;
+  payment_notified_reference?: string;
+  status_reason?: string;
+  refund_due?: boolean;
+  admin_notes?: string;
   created_at: string;
 }
 
@@ -363,7 +369,7 @@ export interface Invoice {
   ai_risk_level: AIRiskLevel;
   ai_risk_reason?: string;
   ai_recommended_action?: string;
-  reminder_sent_count?: number;
+  reminder_count?: number;
   last_reminder_at?: string;
   hold_expires_at?: string;
   notes?: string;
@@ -371,3 +377,186 @@ export interface Invoice {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Staff console
+// ---------------------------------------------------------------------------
+export type DocumentKind = 'food_safety_cert' | 'liability_insurance';
+export type StaffRole = 'staff_admin' | 'super_admin';
+export type Permission = 'bookings' | 'payments' | 'storage' | 'customers' | 'enquiries' | 'availability' | 'settings' | 'reports';
+
+export interface Page<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pages: number;
+}
+
+export interface DaySchedule {
+  date: string;
+  bookings: Booking[];
+  blocks: BlockedSlot[];
+}
+
+export interface StaffDashboard {
+  today: DaySchedule;
+  tomorrow: DaySchedule;
+  queue: {
+    pending_bookings: Booking[];
+    awaiting_payment: Booking[];
+    refunds_due: Booking[];
+    storage_pending: StorageBooking[];
+    storage_awaiting_payment: StorageBooking[];
+    storage_refunds_due: StorageBooking[];
+    new_enquiries: Enquiry[];
+    bonds_to_settle: { invoice_number: string; booking_reference: string; customer_name: string; amount: number }[];
+  };
+}
+
+export interface CalendarData {
+  from: string;
+  to: string;
+  bookings: Booking[];
+  blocks: BlockedSlot[];
+}
+
+export type BookingQuery = {
+  page?: number;
+  limit?: number;
+  status?: string;
+  payment?: string;
+  from?: string;
+  to?: string;
+  sort?: string;
+  search?: string;
+};
+
+export interface StaffBookingInput {
+  user_id?: string;
+  phone?: string;
+  customer?: { full_name: string; email: string; phone: string; business_name?: string; abn?: string };
+  booking_date: string;
+  start_time: string;
+  duration_hours: number;
+  intended_use?: string;
+  team_size?: number;
+  additional_notes?: string;
+  admin_notes?: string;
+  approve: boolean;
+  terms_confirmed: true;
+}
+
+export interface BookingChanges {
+  booking_date?: string;
+  start_time?: string;
+  duration_hours?: number;
+  full_name?: string;
+  business_name?: string;
+  abn?: string;
+  phone?: string;
+  intended_use?: string;
+  team_size?: number;
+  additional_notes?: string;
+  admin_notes?: string;
+}
+
+export interface StatusChange {
+  status?: string;
+  payment_status?: string;
+  reason?: string;
+  admin_notes?: string;
+  access_code?: string;
+  payment_method?: string;
+  payment_reference?: string;
+}
+
+export interface StorageBay {
+  bay_number: number;
+  current: StorageBooking | null;
+  upcoming: StorageBooking[];
+}
+
+export interface Report {
+  from: string;
+  to: string;
+  interval: 'day' | 'month';
+  bookings: {
+    total: number;
+    used: number;
+    hours: number;
+    average_hours: number;
+    open_hours: number;
+    utilisation_percent: number;
+    by_status: Record<string, number>;
+  };
+  income: { received: number; refunded: number; net: number; net_gst: number; by_kind: { kind: string; invoices: number; net: number }[] };
+  storage_leases: number;
+  series: { period: string; bookings: number; hours: number; income: number }[];
+  weekdays: { weekday: number; bookings: number; hours: number }[];
+  top_customers: { name: string; bookings: number; hours: number; total: number }[];
+}
+
+export interface InvoiceSummary {
+  outstanding_amount: number;
+  outstanding_count: number;
+  overdue_amount: number;
+  overdue_count: number;
+  revenue_total: number;
+  gst_total: number;
+  revenue_this_month: number;
+  gst_this_month: number;
+  bonds_held: number;
+  bonds_held_count: number;
+  refunds_due_count: number;
+}
+
+export interface CustomInvoiceInput {
+  customer_name: string;
+  business_name?: string;
+  abn?: string;
+  email?: string;
+  phone?: string;
+  service_date_range?: string;
+  due_date?: string;
+  notes?: string;
+  security_deposit?: number;
+  line_items: { description: string; quantity: number; unit_price: number; taxable?: boolean }[];
+}
+
+export interface PasswordInvite {
+  emailed: boolean;
+  link?: string;
+  expires_in_hours: number;
+}
+
+export interface StaffDirectory {
+  staff: User[];
+  permissions: Record<Permission, string>;
+  two_factor_required: boolean;
+}
+
+export interface AuditEntry {
+  id: string;
+  at: string;
+  action: string;
+  actor: { id?: string; name?: string; email?: string; role?: string };
+  entity_type?: string;
+  entity_id?: string;
+  summary: string;
+  changes?: Record<string, { from?: unknown; to?: unknown }>;
+  ip?: string;
+}
+
+export interface SystemStatus {
+  database: string;
+  environment: string;
+  uptime_seconds: number;
+  checks: { key: string; label: string; ok: boolean; optional?: boolean; detail: string }[];
+  outbox: {
+    pending: number;
+    failed: number;
+    delivered_last_30_days: number;
+    oldest_pending_at: string | null;
+    failed_jobs: { id: string; type: string; template?: string; to?: string; attempts: number; error?: string; failed_at?: string; can_retry: boolean }[];
+  };
+}

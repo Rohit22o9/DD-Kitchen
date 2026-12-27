@@ -3,6 +3,7 @@ const logger = require('./utils/logger');
 const { connectDB, closeDB } = require('./config/db');
 const { createApp } = require('./app');
 const jobs = require('./services/jobs');
+const { alert } = require('./services/alertService');
 const { ensureBays } = require('./services/storageService');
 const KitchenConfig = require('./models/KitchenConfig');
 
@@ -25,10 +26,12 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('unhandledRejection', (err) => {
   logger.error('[server] unhandled rejection', err);
+  alert('unhandled rejection: the API is restarting');
   shutdown('unhandledRejection', 1);
 });
 process.on('uncaughtException', (err) => {
   logger.error('[server] uncaught exception', err);
+  alert('uncaught exception: the API is restarting');
   shutdown('uncaughtException', 1);
 });
 

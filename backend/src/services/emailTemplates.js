@@ -21,6 +21,15 @@ const SUBJECTS = {
   booking_rejected: 'Update on your kitchen booking request',
   booking_cancelled: 'Your kitchen booking was cancelled',
   booking_expired: 'Your unpaid kitchen hold has expired',
+  booking_rescheduled: 'Your kitchen booking has changed',
+  storage_expired: 'Your unpaid storage hold has expired',
+  payment_reminder: 'Payment reminder for your Daily Drop invoice',
+  staff_invite: 'Your Daily Drop staff account',
+  password_changed: 'Your Daily Drop password was changed',
+  staff_new_booking: 'New kitchen booking request',
+  staff_new_storage: 'New storage request',
+  staff_new_enquiry: 'New website enquiry',
+  staff_payment_notice: 'A customer says they have paid',
   storage_received: 'We received your storage booking request',
   storage_approved: 'Your storage booking is approved — payment details inside',
   storage_confirmed: 'Your storage booking is confirmed',
@@ -70,6 +79,23 @@ const bodies = {
   password_reset: (d) =>
     `<p>We received a request to reset your password. This link works once and expires in 1 hour.</p>${button(d.link, 'Choose a new password')}` +
     '<p>If you didn\'t ask for this, you can ignore this email — your password won\'t change.</p>',
+  staff_invite: (d) =>
+    `<p>${esc(d.invited_by || 'An administrator')} has set up a staff account for you. Choose a password to start using it. This link works once and expires in 3 days.</p>${button(d.link, 'Choose my password')}`,
+  password_changed: () =>
+    '<p>The password on your account was just changed, and every other device was signed out.</p>' +
+    `<p>If this wasn't you, reset your password straight away and contact us on ${esc(env.SELLER_PHONE)}.</p>`,
+  payment_reminder: (d) =>
+    `<p>We haven't recorded a payment for ${esc(d.reference_code || d.invoice_number)} yet. If you've already paid, thank you, and please ignore this email.</p>` +
+    '<table style="font-size:14px">' +
+    row('Tax invoice', d.invoice_number) +
+    row('Amount to pay', money(d.amount_payable)) +
+    row('Due', d.due_date) +
+    `</table>${paymentBlock({ reference_code: d.reference_code || d.invoice_number })}`,
+  staff_new_booking: (d) => `<p>${esc(d.customer)} has asked for a kitchen booking.</p>${bookingDetails(d)}${button(d.link, 'Review the booking')}`,
+  staff_new_storage: (d) => `<p>${esc(d.customer)} has asked for a storage bay.</p>${bookingDetails(d)}${button(d.link, 'Review the request')}`,
+  staff_new_enquiry: (d) => `<p>There is a new enquiry (${esc(d.reference_code)}) from the website.</p>${button(d.link, 'Open enquiries')}`,
+  staff_payment_notice: (d) =>
+    `<p>${esc(d.customer)} says the transfer for ${esc(d.reference_code)} has been sent. Check the bank account before recording it.</p>${bookingDetails(d)}`,
   verify_email: (d) => `<p>Please confirm this is your email address.</p>${button(d.link, 'Confirm my email')}`,
   refund_issued: (d) =>
     `<p>We've issued a refund for ${esc(d.reference_code || d.invoice_number)}.</p><table style="font-size:14px">` +
@@ -90,6 +116,9 @@ const render = (template, data = {}) => {
   const subject = SUBJECTS[template];
   if (!subject) throw new Error(`Unknown email template: ${template}`);
   let main = bodies[template] ? bodies[template](data) : `<p>${esc(subject)}.</p>${bookingDetails(data)}`;
+  if (data.reason && /_(rejected|cancelled)$/.test(template)) main += `<p><strong>Reason:</strong> ${esc(data.reason)}</p>`;
+  if (data.paid && /_(rejected|cancelled)$/.test(template)) main += '<p>You have already paid for this booking. We will contact you about your refund.</p>';
+  if (/_received$/.test(template)) main += '<p>Our team will review your request and email you when it is approved.</p>';
   if (/_(received|approved)$/.test(template)) main += paymentBlock(data);
   if (/_confirmed$/.test(template)) {
     main += '<p>Payment received — thank you. Log in to your Daily Drop dashboard to see your door access code.</p>';

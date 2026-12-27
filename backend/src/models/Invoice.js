@@ -88,11 +88,17 @@ const invoiceSchema = new mongoose.Schema(
     paid_at: { type: Date },
     void_reason: { type: String, default: '' },
     voided_at: { type: Date },
+    last_reminder_at: { type: Date },
+    reminder_count: { type: Number, default: 0 },
     notes: { type: String, default: '', maxlength: 2000 },
     issued_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },
   { timestamps: true }
 );
+
+invoiceSchema.index({ createdAt: -1 });
+invoiceSchema.index({ status: 1, due_date: 1 });
+invoiceSchema.index({ status: 1, paid_at: 1 });
 
 invoiceSchema.methods.effectiveStatus = function effectiveStatus(today = perthToday()) {
   if (this.status === 'pending' && this.due_date < today) return 'overdue';
@@ -139,6 +145,8 @@ invoiceSchema.methods.toPublicShape = function toPublicShape(extra = {}) {
     paid_at: this.paid_at?.toISOString(),
     void_reason: this.void_reason || undefined,
     notes: this.notes || undefined,
+    last_reminder_at: this.last_reminder_at?.toISOString(),
+    reminder_count: this.reminder_count || 0,
     reconciled_by_ai: false,
     refunded_amount: toDollars(this.refunded_cents),
     refunded_gst: toDollars(this.refunded_gst_cents),

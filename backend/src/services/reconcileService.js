@@ -11,8 +11,7 @@ const StorageBooking = require('../models/StorageBooking');
 const Invoice = require('../models/Invoice');
 const bookingService = require('./bookingService');
 const storageService = require('./storageService');
-const outbox = require('./outboxService');
-const { bookingRow, storageRow } = require('./syncPayloads');
+const notify = require('./notifications');
 const { toCents, toDollars } = require('../utils/money');
 const { badRequest } = require('../utils/httpError');
 
@@ -146,15 +145,15 @@ const reconcile = async (admin, { csv, apply }) => {
         await mongoose.connection.transaction(async (session) => {
           const Model = target.kind === 'BK' ? Booking : StorageBooking;
           const fresh = await Model.findById(d._id).select('+access_code').session(session);
-          if (fresh.payment_status === 'paid') return;
+          if (fresh.payment_status === 'paid') return; // a duplicate line in the same file
           if (target.kind === 'BK') {
             await bookingService.applyPayment(fresh, { method: 'Bank transfer (statement import)', reference: paymentRef }, admin, session);
             await fresh.save({ session });
-            await outbox.enqueue('upsert_booking', { row: bookingRow(fresh) }, session);
+            await notify.booking(fresh, 'booking_confirmed', { session });
           } else {
             await storageService.applyStoragePayment(fresh, { method: 'Bank transfer (statement import)', reference: paymentRef }, admin, session);
             await fresh.save({ session });
-            await outbox.enqueue('upsert_storage', { row: storageRow(fresh) }, session);
+            await notify.storage(fresh, 'storage_confirmed', { session });
           }
         });
         r.status = 'recorded';

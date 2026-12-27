@@ -15,10 +15,13 @@ const outboxJobSchema = new mongoose.Schema(
     next_attempt_at: { type: Date, default: Date.now },
     locked_until: { type: Date },
     last_error: { type: String },
+    completed_at: { type: Date }, // set on delivery; delivered jobs are removed 30 days later
+    scrubbed: { type: Boolean, default: false }, // message body removed
   },
   { timestamps: true }
 );
 
 outboxJobSchema.index({ status: 1, next_attempt_at: 1 });
+outboxJobSchema.index({ completed_at: 1 }, { expireAfterSeconds: 30 * 86400 });
 
 module.exports = mongoose.model('OutboxJob', outboxJobSchema);

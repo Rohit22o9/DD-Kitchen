@@ -2,6 +2,8 @@ const Enquiry = require('../models/Enquiry');
 const outbox = require('../services/outboxService');
 const { enquiryRow } = require('../services/syncPayloads');
 const { enquiryRef } = require('../utils/refCode');
+const env = require('../config/env');
+const notify = require('../services/notifications');
 const { asyncHandler } = require('../utils/httpError');
 
 const createEnquiry = asyncHandler(async (req, res) => {
@@ -21,6 +23,7 @@ const createEnquiry = asyncHandler(async (req, res) => {
     message: b.message,
   });
   await outbox.enqueue('upsert_enquiry', { row: enquiryRow(enquiry) });
+  await notify.staff('staff_new_enquiry', { reference_code: enquiry.reference_code, link: `${env.APP_URL}/#admin/enquiries` });
   // Only echo back what the visitor submitted, plus the reference.
   res.status(201).json({
     success: true,
